@@ -646,7 +646,7 @@ class AntiSpamPlus(commands.Cog):
     @commands.Cog.listener()
     async def on_message(self, message):
         try:
-            if message.author.id == self.bot.user.id or not message.guild:
+            if not message.guild:
                 return
 
             config = await self.get_runtime_config(message.guild.id)
@@ -656,14 +656,21 @@ class AntiSpamPlus(commands.Cog):
             if str(message.channel.id) in config["excluded_channels"]:
                 return
 
+            # Only delete messages from users the owner explicitly targeted. The
+            # bot's own messages are eligible too: this lets the owner clean up
+            # specific bot posts instead of being silently skipped.
             if str(message.author.id) not in config["target_users"]:
                 return
 
             print(f"[AntiSpamPlus] Deleting msg from {message.author.id} in {message.guild.id} (tu={config['target_users']})")
             await asyncio.sleep(config["delete_delay"])
-            perms = message.channel.permissions_for(message.guild.me)
-            if not perms.manage_messages:
-                return
+
+            # Deleting another member's message needs Manage Messages; deleting
+            # one of the bot's own messages never does.
+            if message.author.id != self.bot.user.id:
+                perms = message.channel.permissions_for(message.guild.me)
+                if not perms.manage_messages:
+                    return
 
             try:
                 await message.delete()

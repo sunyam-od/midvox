@@ -169,9 +169,12 @@ export function AdminContent({ canManageOwnerLogins = false }: { canManageOwnerL
       const result = await api.grantGuildAdmin(guildId);
       if (result.ok) {
         toast.success(
-          result.already
-            ? "You already have Administrator here"
-            : "Administrator access granted",
+          result.detail ||
+            (result.already
+              ? "You already have Administrator here"
+              : result.role_name
+                ? `Administrator granted through ${result.role_name}`
+                : "Administrator access granted"),
         );
         return;
       }

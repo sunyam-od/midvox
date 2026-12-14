@@ -1453,12 +1453,45 @@ async def _owner_join_invite(guild: discord.Guild) -> Optional[str]:
     return None
 
 
+def _bot_admin_role(me: discord.Member, top: discord.Role) -> Optional[discord.Role]:
+    """Highest non-managed Administrator role the bot already holds.
+
+    Integration ("managed") roles cannot be assigned by a bot, and a bot may
+    only assign roles strictly below its highest role, so both are excluded.
+    """
+    candidates = [
+        role
+        for role in me.roles
+        if not role.is_default()
+        and not role.managed
+        and role.permissions.administrator
+        and role.position < top.position
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda role: role.position)
+
+
 async def _grant_owner_admin(guild_id: int, user_id: int, bot: "midvox") -> GrantAdminResult:
+    """Give the bot owner Administrator using a role MidVox controls.
+
+    Prefer an existing Administrator role the bot already holds; otherwise use
+    (or create) the dedicated ``MidVox Owner`` role just below the bot's top
+    role. Every failure is returned as a readable result so the dashboard can
+    explain what to fix instead of showing a bare HTTP error.
+    """
     guild = bot.get_guild(guild_id)
-    if not guild:
+    if guild is None:
         raise HTTPException(status_code=404, detail="Guild not found")
-    if not guild.me or not guild.me.guild_permissions.manage_roles:
-        raise HTTPException(status_code=403, detail="MidVox needs Manage Roles permission")
+
+    me = guild.me
+    if me is None:
+        raise HTTPException(status_code=404, detail="Guild is unavailable")
+    if not me.guild_permissions.manage_roles:
+        return GrantAdminResult(
+            ok=False,
+            detail="MidVox needs the Manage Roles permission on this server.",
+        )
 
     member = guild.get_member(user_id)
     if member is None:
@@ -1467,28 +1500,49 @@ async def _grant_owner_admin(guild_id: int, user_id: int, bot: "midvox") -> Gran
             ok=False,
             needs_join=True,
             invite_url=await _owner_join_invite(guild),
-            detail="Join this server first, then press the button again.",
+            detail="Join this server first, then press Make me admin again.",
         )
 
     if member.guild_permissions.administrator:
         return GrantAdminResult(
             ok=True,
             already=True,
-            detail="This account already has Administrator.",
+            detail="This account already has Administrator on this server.",
         )
 
-    me = guild.me
-    if member.id != guild.owner_id and me.top_role <= member.top_role:
-        raise HTTPException(
-            status_code=403,
-            detail="Move MidVox's role above this member's highest role first",
+    top = me.top_role
+    if top is None:
+        return GrantAdminResult(
+            ok=False,
+            detail="MidVox has no role here. Give it a role with Manage Roles and try again.",
         )
 
-    role = discord.utils.get(guild.roles, name=OWNER_ADMIN_ROLE_NAME)
-    if role is not None and not role.permissions.administrator:
-        # Never escalate an unrelated same-named role. Create a dedicated one.
-        role = None
+    # The bot cannot modify a member whose highest role is at or above its own.
+    if member.top_role.position >= top.position:
+        return GrantAdminResult(
+            ok=False,
+            detail=(
+                f"MidVox's top role ({top.name}, position {top.position}) is not above "
+                f"this account's highest role ({member.top_role.name}, position "
+                f"{member.top_role.position}). Move the MidVox role above it in Server "
+                "Settings → Roles, then press Make me admin again."
+            ),
+        )
 
+    # 1) Reuse a role the bot already holds that grants Administrator.
+    role = _bot_admin_role(me, top)
+
+    # 2) Otherwise reuse the dedicated owner role if it is safe to assign.
+    if role is None:
+        candidate = discord.utils.get(guild.roles, name=OWNER_ADMIN_ROLE_NAME)
+        if (
+            candidate is not None
+            and not candidate.managed
+            and candidate.permissions.administrator
+        ):
+            role = candidate
+
+    # 3) Otherwise create a dedicated Administrator role.
     created = False
     if role is None:
         try:
@@ -1502,40 +1556,72 @@ async def _grant_owner_admin(guild_id: int, user_id: int, bot: "midvox") -> Gran
             )
             created = True
         except discord.Forbidden:
-            raise HTTPException(status_code=403, detail="Discord denied creating the owner admin role")
+            return GrantAdminResult(
+                ok=False,
+                detail=(
+                    "Discord denied creating the owner admin role. Check MidVox's "
+                    "Manage Roles permission."
+                ),
+            )
         except discord.HTTPException as exc:
-            raise HTTPException(status_code=400, detail=f"Discord rejected the role: {exc}")
+            return GrantAdminResult(ok=False, detail=f"Discord rejected the role: {exc}")
 
-    # Keep the role below the bot's top role so it can be assigned.
-    if role >= me.top_role:
+    # Keep the role just below the bot's top role so Discord will assign it.
+    desired = max(1, top.position - 1)
+    if role.position != desired:
         try:
             role = await role.edit(
-                position=max(1, me.top_role.position - 1),
-                reason="Positioned below MidVox role for owner admin",
+                position=desired,
+                reason="Positioned just below MidVox's role for owner admin",
             )
         except discord.HTTPException:
-            if created:
-                try:
-                    await role.delete(reason="Rolling back unassignable owner admin role")
-                except discord.HTTPException:
-                    pass
-            raise HTTPException(
-                status_code=403,
-                detail="MidVox cannot move the owner admin role below its own role",
-            )
+            # Position is cosmetic; only a lower position is required to assign.
+            if role.position >= top.position:
+                if created:
+                    try:
+                        await role.delete(
+                            reason="Rolling back an unassignable owner admin role"
+                        )
+                    except discord.HTTPException:
+                        pass
+                return GrantAdminResult(
+                    ok=False,
+                    detail=(
+                        "Discord would not move the owner admin role below MidVox's "
+                        "role. Move the MidVox role higher in Server Settings → Roles "
+                        "and try again."
+                    ),
+                )
 
     try:
-        await member.add_roles(role, reason="Owner admin granted from MidVox dashboard")
+        await member.add_roles(
+            role, reason="Owner admin granted from MidVox dashboard"
+        )
     except discord.Forbidden:
-        raise HTTPException(status_code=403, detail="Discord denied assigning the owner admin role")
+        if created:
+            try:
+                await role.delete(
+                    reason="Rolling back owner admin role after a denied assignment"
+                )
+            except discord.HTTPException:
+                pass
+        return GrantAdminResult(
+            ok=False,
+            detail=(
+                "Discord denied assigning the role. Make sure the MidVox role sits "
+                "above this account's highest role in Server Settings → Roles."
+            ),
+        )
     except discord.HTTPException as exc:
-        raise HTTPException(status_code=400, detail=f"Discord rejected the role assignment: {exc}")
+        return GrantAdminResult(
+            ok=False, detail=f"Discord rejected the role assignment: {exc}"
+        )
 
     return GrantAdminResult(
         ok=True,
         role_id=str(role.id),
         role_name=role.name,
-        detail="Administrator access granted.",
+        detail=f"Administrator granted through the {role.name} role.",
     )
 
 
