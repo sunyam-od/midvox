@@ -1517,6 +1517,18 @@ async def _grant_owner_admin(guild_id: int, user_id: int, bot: "midvox") -> Gran
             detail="MidVox has no role here. Give it a role with Manage Roles and try again.",
         )
 
+    if top.position < 2:
+        # Nothing can be placed below the lowest possible role, so the bot
+        # could never assign a new Administrator role to anyone.
+        return GrantAdminResult(
+            ok=False,
+            detail=(
+                "MidVox's role is at the very bottom of the hierarchy. Move it "
+                "above other roles in Server Settings → Roles, then press Make "
+                "me admin again."
+            ),
+        )
+
     # The bot cannot modify a member whose highest role is at or above its own.
     if member.top_role.position >= top.position:
         return GrantAdminResult(
