@@ -20,7 +20,10 @@ from discord.ext import commands
 
 DEFAULT_CHANNEL_ID = 1531581881928384532
 MAX_FIELD = 1020
-SEND_SPACING = 1.1  # Discord allows 5 messages / 5 seconds per channel
+# Discord allows 5 messages / 5 seconds per channel. Leave headroom so the
+# trail never consumes the whole allowance that deletes and uploads need.
+SEND_SPACING = 2.0
+SEND_ATTEMPTS = 3
 
 RED = 0xED4245
 ORANGE = 0xE67E22
@@ -197,24 +200,40 @@ class AuditTrail(commands.Cog):
         while True:
             embed = await self._queue.get()
             try:
-                channel = await self._audit_channel()
-                if channel is not None:
-                    await channel.send(
-                        embed=embed,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                status = getattr(error, "status", None)
-                detail = f"{type(error).__name__}"
-                if status is not None:
-                    detail += f" {status}"
-                print(f"[audit] could not send log: {detail}")
-                if status == 429 or isinstance(error, discord.RateLimited):
-                    # Back off for the window Discord reported; the fixed
-                    # spacing below then keeps the channel under 5/5s again.
-                    await asyncio.sleep(min(_retry_after(error, 5.0), 30.0))
+                for attempt in range(1, SEND_ATTEMPTS + 1):
+                    channel = await self._audit_channel()
+                    if channel is None:
+                        break
+                    try:
+                        await channel.send(
+                            embed=embed,
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        status = getattr(error, "status", None)
+                        limited = status == 429 or isinstance(
+                            error, discord.RateLimited
+                        )
+                        if not limited:
+                            detail = f"{type(error).__name__}"
+                            if status is not None:
+                                detail += f" {status}"
+                            print(f"[audit] could not send log: {detail}")
+                            break
+                        if attempt == SEND_ATTEMPTS:
+                            print(
+                                "[audit] dropped a log entry after "
+                                f"{SEND_ATTEMPTS} rate-limited attempts"
+                            )
+                            break
+                        # Wait out the window Discord reported instead of
+                        # discarding the entry the moment the bucket is dry.
+                        wait = min(_retry_after(error, 5.0), 60.0)
+                        print(f"[audit] rate limited; retrying in {wait:.1f}s")
+                        await asyncio.sleep(wait)
             finally:
                 self._queue.task_done()
             # Space sends out so a purge cannot trip the channel rate limit.

@@ -198,6 +198,29 @@ def _trim_process_memory():
 INSTAGRAM_API_SECONDS = _env_seconds("INSTAGRAM_API_TIMEOUT", 45)
 INSTAGRAM_COBALT_SECONDS = _env_seconds("INSTAGRAM_COBALT_TIMEOUT", 40)
 
+# A single hung yt-dlp/WARP call used to hold the shared download lock until the
+# process restarted, which looked like "downloads work once and then stop".
+DOWNLOAD_LOCK_SECONDS = _env_seconds("MEDIA_DOWNLOAD_LOCK_TIMEOUT", 300)
+UPLOAD_ATTEMPTS = 3
+
+
+def _retry_after(error, default=5.0):
+    """Seconds Discord asked us to wait, capped so one upload cannot hang."""
+    retry = getattr(error, "retry_after", None)
+    if retry is None:
+        response = getattr(error, "response", None)
+        headers = getattr(response, "headers", None) or {}
+        for key in ("Retry-After", "X-RateLimit-Reset-After"):
+            try:
+                retry = float(headers.get(key))
+                break
+            except (TypeError, ValueError):
+                continue
+    try:
+        return min(max(0.5, float(retry)), 60.0)
+    except (TypeError, ValueError):
+        return default
+
 
 class InstaDownloader(commands.Cog):
     def __init__(self, bot):
@@ -1138,7 +1161,22 @@ class InstaDownloader(commands.Cog):
         try:
             # Serialize expensive extraction/encoding to bound peak memory.
             async with self._download_lock:
-                succeeded = bool(await self._download_and_send_inner(message, url, config, source))
+                try:
+                    succeeded = bool(
+                        await asyncio.wait_for(
+                            self._download_and_send_inner(
+                                message, url, config, source
+                            ),
+                            timeout=DOWNLOAD_LOCK_SECONDS,
+                        )
+                    )
+                except asyncio.TimeoutError:
+                    print(
+                        f"[InstaDL] download for {url} exceeded "
+                        f"{DOWNLOAD_LOCK_SECONDS}s; releasing the download lock",
+                        flush=True,
+                    )
+                    raise
         except Exception as error:
             print(f"[InstaDL] download crashed for {url}: {type(error).__name__}")
             self._last_failure_reason = (
@@ -1272,11 +1310,27 @@ class InstaDownloader(commands.Cog):
         await self._send_status(message.channel, text, reference=message)
 
     async def _send_media(self, message, file_path, source, ext):
-        await message.channel.send(
-            file=discord.File(
-                file_path, filename=f"{source}_{int(time.time())}{ext}"
-            )
-        )
+        """Upload the finished media, waiting out a rate limit instead of
+        dropping the file. A 429 here used to lose the whole download."""
+        for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+            try:
+                await message.channel.send(
+                    file=discord.File(
+                        file_path, filename=f"{source}_{int(time.time())}{ext}"
+                    )
+                )
+                return
+            except discord.HTTPException as error:
+                limited = getattr(error, "status", None) == 429
+                if not limited or attempt == UPLOAD_ATTEMPTS:
+                    raise
+                wait = _retry_after(error, 5.0)
+                print(
+                    f"[InstaDL] upload rate limited; retrying in {wait:.1f}s "
+                    f"(attempt {attempt}/{UPLOAD_ATTEMPTS})",
+                    flush=True,
+                )
+                await asyncio.sleep(wait)
 
     async def _download_and_send_inner(self, message, url, config, source="instagram"):
         """Download through every available route, then repost the media inline.

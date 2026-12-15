@@ -89,6 +89,20 @@ class InvalidCredential(RuntimeError):
     """Discord explicitly rejected authentication; operator action is required."""
 
 
+class RateLimitedWait(RuntimeError):
+    """Discord is blocking this IP/token; wait out the reported window.
+
+    Exiting on this and letting the supervisor restart every 5 seconds is what
+    turned a soft limit into a long IP-wide block, so callers sleep instead.
+    """
+
+    def __init__(self, retry_after):
+        super().__init__(
+            f"Discord rate limited the account worker for {retry_after:.0f}s"
+        )
+        self.retry_after = retry_after
+
+
 async def validate_user_token(session: aiohttp.ClientSession) -> None:
     """Validate the token outside the Electron renderer.
 
@@ -109,6 +123,14 @@ async def validate_user_token(session: aiohttp.ClientSession) -> None:
     ) as response:
         if response.status == 401:
             raise InvalidCredential("Discord rejected the selected account login (HTTP 401). Sign in again in Admin Panel > Discord login, or update USER_TOKEN.")
+        if response.status == 429:
+            wait = 0.0
+            with contextlib.suppress(TypeError, ValueError):
+                wait = float(response.headers.get("Retry-After") or 0)
+            if wait <= 0:
+                with contextlib.suppress(Exception):
+                    wait = float((await response.json()).get("retry_after") or 0)
+            raise RateLimitedWait(min(max(wait, 30.0), 3600.0))
         if response.status != 200:
             # A 403 can come from an edge challenge. Do not call it a revoked
             # credential or permanently disable the worker on that evidence.
@@ -885,11 +907,30 @@ if __name__ == "__main__":
             with contextlib.suppress(OSError):
                 os.remove("/tmp/midvox-bump-worker.pid")
             raise SystemExit(77)
+        renewal = None
         try:
+            stopped = asyncio.Event()
+            # Keep the lease fresh while we wait, otherwise a 429 pause would
+            # let the lease expire and a second container could take over.
+            renewal = asyncio.create_task(renew_lease(lease, stopped))
             # Validate only after owning the lease, so a second container does
             # not touch the token at all.
             async with aiohttp.ClientSession() as session:
-                await validate_user_token(session)
+                while True:
+                    try:
+                        await validate_user_token(session)
+                        break
+                    except RateLimitedWait as blocked:
+                        # Stay inside this process and wait the reported
+                        # window. Exiting here made start.sh retry every 5s,
+                        # which escalated the block to the whole container.
+                        print(f"[user-session] {blocked}", flush=True)
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(
+                                stopped.wait(), timeout=blocked.retry_after
+                            )
+                        if stopped.is_set():
+                            raise SystemExit(77)
             print("[user-session] credential accepted; starting independent components", flush=True)
             account = saved_browser_account()
             print(f"[user-session] account source: {'saved browser login ' + str(account['id']) if account else 'USER_TOKEN'}", flush=True)
@@ -902,13 +943,11 @@ if __name__ == "__main__":
                 tasks.append(supervise("bump", loop))
             else:
                 print("[bump] disabled: BUMP_CHANNEL_ID is not configured", flush=True)
-            stopped = asyncio.Event()
             event_loop = asyncio.get_running_loop()
             for signum in (signal.SIGTERM, signal.SIGINT):
                 event_loop.add_signal_handler(signum, stopped.set)
             running = asyncio.gather(*tasks)
             shutdown = asyncio.create_task(stopped.wait())
-            renewal = asyncio.create_task(renew_lease(lease, stopped))
             try:
                 done, _ = await asyncio.wait(
                     (running, shutdown), return_when=asyncio.FIRST_COMPLETED
@@ -923,6 +962,10 @@ if __name__ == "__main__":
                     running, shutdown, renewal, return_exceptions=True
                 )
         finally:
+            if renewal is not None:
+                renewal.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await renewal
             await asyncio.to_thread(lease.release)
 
     try:

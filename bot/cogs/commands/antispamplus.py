@@ -26,6 +26,24 @@ CONFIG_DEFAULTS = {
 }
 
 
+def _retry_after(error, default=5.0):
+    """Seconds Discord asked us to wait, capped so one delete cannot hang."""
+    retry = getattr(error, "retry_after", None)
+    if retry is None:
+        response = getattr(error, "response", None)
+        headers = getattr(response, "headers", None) or {}
+        for key in ("Retry-After", "X-RateLimit-Reset-After"):
+            try:
+                retry = float(headers.get(key))
+                break
+            except (TypeError, ValueError):
+                continue
+    try:
+        return min(max(0.5, float(retry)), 60.0)
+    except (TypeError, ValueError):
+        return default
+
+
 def _doc_to_config(doc):
     def _int(v, default):
         try:
@@ -66,6 +84,7 @@ class AntiSpamPlus(commands.Cog):
         self.message_reactions = defaultdict(lambda: defaultdict(int))
         self.cooldown = {}
         self.config_cache = {}
+        self._warned_channels = set()
         bot.loop.create_task(self._seed_blocked_commands())
         bot.loop.create_task(self._mongo_watch())
 
@@ -643,6 +662,51 @@ class AntiSpamPlus(commands.Cog):
 
     # ── Listeners ────────────────────────────────────────────────────────
 
+    async def _delete_with_retry(self, message, attempts=3):
+        """Delete one message, retrying only while Discord is rate limiting.
+
+        A 429 used to be swallowed here, so the owner saw a bot that
+        "deleted once and then stopped" with nothing in the log. Wait out the
+        reported window and report a real failure instead of hiding it.
+        """
+        for attempt in range(1, attempts + 1):
+            try:
+                await message.delete()
+                return True
+            except discord.NotFound:
+                return True
+            except discord.Forbidden as error:
+                print(
+                    f"[AntiSpamPlus] cannot delete {message.id}: "
+                    f"Forbidden ({getattr(error, 'status', '?')})",
+                    flush=True,
+                )
+                return False
+            except discord.HTTPException as error:
+                status = getattr(error, "status", None)
+                if status != 429:
+                    print(
+                        f"[AntiSpamPlus] delete failed for {message.id}: "
+                        f"{status or type(error).__name__}",
+                        flush=True,
+                    )
+                    return False
+                if attempt == attempts:
+                    print(
+                        f"[AntiSpamPlus] gave up deleting {message.id} after "
+                        f"{attempts} rate-limited attempts",
+                        flush=True,
+                    )
+                    return False
+                wait = _retry_after(error, 5.0)
+                print(
+                    f"[AntiSpamPlus] rate limited deleting {message.id}; "
+                    f"waiting {wait:.1f}s",
+                    flush=True,
+                )
+                await asyncio.sleep(wait)
+        return False
+
     @commands.Cog.listener()
     async def on_message(self, message):
         try:
@@ -666,16 +730,23 @@ class AntiSpamPlus(commands.Cog):
             await asyncio.sleep(config["delete_delay"])
 
             # Deleting another member's message needs Manage Messages; deleting
-            # one of the bot's own messages never does.
+            # one of the bot's own messages never does. Say so once per
+            # channel instead of silently skipping every future message.
             if message.author.id != self.bot.user.id:
                 perms = message.channel.permissions_for(message.guild.me)
                 if not perms.manage_messages:
+                    warned = (message.guild.id, message.channel.id)
+                    if warned not in self._warned_channels:
+                        self._warned_channels.add(warned)
+                        print(
+                            f"[AntiSpamPlus] cannot delete messages in "
+                            f"#{getattr(message.channel, 'name', message.channel.id)}: "
+                            "the bot is missing Manage Messages",
+                            flush=True,
+                        )
                     return
 
-            try:
-                await message.delete()
-            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-                pass
+            await self._delete_with_retry(message)
 
         except Exception as e:
             print(f"AntiSpamPlus on_message error: {e}")

@@ -59,6 +59,14 @@ class Tracking(commands.Cog):
             self.invites[invite.guild.id] = await invite.guild.invites()
         except discord.Forbidden:
             pass
+        except discord.HTTPException as error:
+            # Invite tracking is best-effort; a 429 here must not kill the
+            # listener or print a traceback on every event.
+            print(
+                f"[inviteTracker] could not refresh invites for "
+                f"{invite.guild.id}: {getattr(error, 'status', 'HTTPException')}",
+                flush=True,
+            )
 
     @commands.Cog.listener()
     async def on_member_join(self, member):
@@ -69,6 +77,15 @@ class Tracking(commands.Cog):
         try:
             invites_after = await guild.invites()
         except discord.Forbidden:
+            invites_after = []
+        except discord.HTTPException as error:
+            # A global 429 used to escape here and print a traceback on every
+            # join. Invite tracking is best-effort, so skip this join.
+            print(
+                f"[inviteTracker] could not read invites for {guild.id}: "
+                f"{getattr(error, 'status', 'HTTPException')}",
+                flush=True,
+            )
             invites_after = []
 
         inviter = None
