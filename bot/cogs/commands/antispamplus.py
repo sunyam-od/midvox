@@ -39,7 +39,7 @@ def _retry_after(error, default=5.0):
             except (TypeError, ValueError):
                 continue
     try:
-        return min(max(0.5, float(retry)), 60.0)
+        return min(max(0.5, float(retry)), 900.0)
     except (TypeError, ValueError):
         return default
 

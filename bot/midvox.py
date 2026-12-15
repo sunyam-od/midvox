@@ -400,7 +400,27 @@ def _startup_rate_limit_wait(error, attempt):
         wait = 0.0
     if wait <= 0:
         wait = (2 ** min(attempt, 5)) + random.random()
-    return min(max(wait, 5.0), 300.0)
+    # Discord's IP blocks have been reporting 600-800s windows here. Retrying
+    # sooner than the window just renews the block and burns an attempt.
+    return min(max(wait, 5.0), 900.0)
+
+
+async def _release_failed_login():
+    """Close the HTTP session a failed login left behind.
+
+    discord.py builds a new HTTPClient for every start(). When login raises,
+    that session is never closed, so aiohttp prints "Unclosed client session"
+    on every retry and the sockets pile up inside a 512 MB container.
+    """
+    http = getattr(client, "http", None)
+    if not hasattr(http, "is_closed"):
+        return
+    try:
+        if http.is_closed():
+            return
+        await http.close()
+    except Exception:
+        pass
 
 
 async def main():
@@ -459,6 +479,7 @@ async def main():
                     f"Discord rate limit at startup. Retrying in "
                     f"{wait_time:.0f}s (attempt {attempt})..."
                 )
+                await _release_failed_login()
                 await asyncio.sleep(wait_time)
             except discord.HTTPException as error:
                 if error.status != 429:
@@ -469,6 +490,7 @@ async def main():
                     f"Discord rate limit at startup. Retrying in "
                     f"{wait_time:.0f}s (attempt {attempt})..."
                 )
+                await _release_failed_login()
                 await asyncio.sleep(wait_time)
 
         # Final online sync on graceful shutdown.

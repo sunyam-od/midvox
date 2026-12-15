@@ -231,7 +231,7 @@ class AuditTrail(commands.Cog):
                             break
                         # Wait out the window Discord reported instead of
                         # discarding the entry the moment the bucket is dry.
-                        wait = min(_retry_after(error, 5.0), 60.0)
+                        wait = min(_retry_after(error, 5.0), 600.0)
                         print(f"[audit] rate limited; retrying in {wait:.1f}s")
                         await asyncio.sleep(wait)
             finally:

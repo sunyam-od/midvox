@@ -219,12 +219,13 @@ BUMP_PID=""
 export COOKIE_PATH=/tmp/midvox-youtube-cookies.json
 timeout 90s python /opt/youtube-session/youtube_session_store.py || echo "WARNING: Login restore timed out; continuing startup."
 
-# The account worker powers /bump and linked-account interactions. Its default
-# Gateway path is a small aiohttp client (~40 MB), so it stays enabled in
-# low-memory mode; only the heavy Electron desktop client is suppressed. Set
-# BUMP_ENABLED=0 to turn the worker off completely.
+# The account worker powers /bump and linked-account interactions, but it logs
+# in with a human user token. Discord treats that as automation and blocks the
+# whole container's IP for ~10 minutes at a time, which also takes the bot's
+# message deletes and uploads down with it. Off by default; set BUMP_ENABLED=1
+# to run it.
 RUN_BUMP=1
-if [ "${BUMP_ENABLED:-1}" = "0" ] || [ "$LOGIN_ONLY" = "1" ]; then
+if [ "${BUMP_ENABLED:-0}" = "0" ] || [ "$LOGIN_ONLY" = "1" ]; then
   RUN_BUMP=0
 fi
 if [ "$LOW_MEMORY" = "1" ]; then
