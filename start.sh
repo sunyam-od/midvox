@@ -51,6 +51,57 @@ if [ "${#MISSING_ENV[@]}" -gt 0 ]; then
   exit 1
 fi
 
+# Discord's authorize page never uses the client secret, so a stale secret only
+# fails after the user approves and looks like "login did nothing". Check the
+# secret against the active bot application and log the result without ever
+# printing the secret itself.
+OAUTH_REDIRECT="${NEXTAUTH_URL:-http://localhost:${PORT:-8080}}"
+OAUTH_REDIRECT="${OAUTH_REDIRECT%/}/api/auth/callback/discord"
+OAUTH_STATE="$(python - "$DISCORD_CLIENT_ID" "$DISCORD_CLIENT_SECRET" "$OAUTH_REDIRECT" <<'PY'
+import json
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+client_id, secret, redirect_uri = sys.argv[1:4]
+body = urllib.parse.urlencode(
+    {
+        "client_id": client_id,
+        "client_secret": secret,
+        "grant_type": "authorization_code",
+        "code": "midvox-startup-credential-check",
+        "redirect_uri": redirect_uri,
+    }
+).encode()
+request = urllib.request.Request(
+    "https://discord.com/api/oauth2/token",
+    data=body,
+    headers={
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) MidVoxStartup/1.0",
+    },
+)
+try:
+    urllib.request.urlopen(request, timeout=10)
+except urllib.error.HTTPError as error:
+    try:
+        kind = json.load(error).get("error", "")
+    except Exception:
+        kind = ""
+    print("invalid" if kind == "invalid_client" else "valid")
+except Exception:
+    print("unknown")
+else:
+    print("valid")
+PY
+)"
+if [ "$OAUTH_STATE" = "invalid" ]; then
+  echo "WARNING: DISCORD_CLIENT_SECRET does not match bot application ${DISCORD_CLIENT_ID}. Website Discord login will fail after approval; copy the current secret from the Discord Developer Portal into this service's environment and redeploy." >&2
+else
+  echo "Discord OAuth credential check: ${OAUTH_STATE}."
+fi
+
 # Fail deployment immediately when the image is missing required runtimes.
 for runtime in python node; do
   if ! command -v "$runtime" >/dev/null 2>&1; then

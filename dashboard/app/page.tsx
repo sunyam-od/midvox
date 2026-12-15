@@ -194,6 +194,7 @@ export default function HomePage() {
   const [darkMode, setDarkMode] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const { status } = useSession();
   const router = useRouter();
   const isAuthenticated = status === "authenticated";
@@ -230,6 +231,20 @@ export default function HomePage() {
     : isAuthenticated
       ? "Dashboard"
       : "Log in";
+
+  useEffect(() => {
+    const error = new URLSearchParams(window.location.search).get("error");
+    if (!error) return;
+    setAuthError(
+      error === "OAuthCallback"
+        ? "Discord sign-in could not be completed. This usually means the MidVox OAuth client secret is out of date. The site owner needs to update DISCORD_CLIENT_SECRET in the deployment settings, then try again."
+        : error === "AccessDenied"
+          ? "Discord sign-in was cancelled before it finished."
+          : error === "Configuration"
+            ? "Discord sign-in is not configured correctly on this deployment."
+            : `Discord sign-in failed (${error}). Please try again.`,
+    );
+  }, []);
 
   useEffect(() => {
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
@@ -286,6 +301,23 @@ export default function HomePage() {
           </div>
         </nav>
       </header>
+
+      {authError && (
+        <div
+          role="alert"
+          className="mx-auto mt-3 flex w-full max-w-6xl items-start gap-3 rounded-xl border border-red-300/60 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-400/40 dark:bg-red-950/40 dark:text-red-200"
+        >
+          <ShieldCheck size={18} className="mt-0.5 shrink-0" />
+          <p className="flex-1">{authError}</p>
+          <button
+            type="button"
+            className="text-xs font-semibold underline"
+            onClick={() => setAuthError(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <main id="top">
         <section className="mob-hero">

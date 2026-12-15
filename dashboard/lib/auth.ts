@@ -37,5 +37,8 @@ export const authOptions: AuthOptions = {
   },
   pages: {
     signIn: "/",
+    // Send OAuth failures back to the site so the reason is visible instead of
+    // showing NextAuth's generic error page.
+    error: "/",
   },
 };
