@@ -376,6 +376,33 @@ def keep_alive():
 keep_alive()
 
 # --- Main Bot Execution ---
+def _startup_rate_limit_wait(error, attempt):
+    """Wait for Discord's reported window instead of crash-looping the container.
+
+    A login 429 can last several minutes. The old loop gave up after five
+    attempts, which restarted the process and immediately spent more requests
+    against the same block. Keep the web server (and the process) alive so the
+    bot reconnects as soon as Discord clears the limit.
+    """
+    retry = getattr(error, "retry_after", None)
+    if retry is None:
+        response = getattr(error, "response", None)
+        headers = getattr(response, "headers", None) or {}
+        for key in ("Retry-After", "X-RateLimit-Reset-After"):
+            try:
+                retry = float(headers.get(key))
+                break
+            except (TypeError, ValueError):
+                continue
+    try:
+        wait = float(retry)
+    except (TypeError, ValueError):
+        wait = 0.0
+    if wait <= 0:
+        wait = (2 ** min(attempt, 5)) + random.random()
+    return min(max(wait, 5.0), 300.0)
+
+
 async def main():
     if not OWNER_IDS:
         raise SystemExit(
@@ -420,20 +447,29 @@ async def main():
             client.mongo_status = "not_configured"
             print("\033[33m◈ MONGO_URI is not set — online settings persistence is disabled\033[0m")
 
-        max_retries = 5
-        for attempt in range(max_retries):
+        attempt = 0
+        while True:
             try:
                 await client.start(TOKEN)
                 break
-            except discord.HTTPException as e:
-                if e.status == 429:
-                    wait_time = min((2 ** attempt) + random.random(), 60)
-                    print(f"Rate limited. Retrying in {wait_time:.2f} seconds...")
-                    await asyncio.sleep(wait_time)
-                else:
+            except discord.RateLimited as error:
+                attempt += 1
+                wait_time = _startup_rate_limit_wait(error, attempt)
+                print(
+                    f"Discord rate limit at startup. Retrying in "
+                    f"{wait_time:.0f}s (attempt {attempt})..."
+                )
+                await asyncio.sleep(wait_time)
+            except discord.HTTPException as error:
+                if error.status != 429:
                     raise
-        else:
-            raise Exception("Bot failed to start after multiple retries due to rate limiting.")
+                attempt += 1
+                wait_time = _startup_rate_limit_wait(error, attempt)
+                print(
+                    f"Discord rate limit at startup. Retrying in "
+                    f"{wait_time:.0f}s (attempt {attempt})..."
+                )
+                await asyncio.sleep(wait_time)
 
         # Final online sync on graceful shutdown.
         if hasattr(client, "mongo") and client.mongo:
