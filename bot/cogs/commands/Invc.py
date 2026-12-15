@@ -6,6 +6,25 @@ from utils.Tools import *
 from utils.cv2 import CV2
 from utils.config import *
 
+
+def _rate_limit_wait(error, default=5.0):
+    """Seconds Discord asked us to wait, capped so one event cannot hang."""
+    retry = getattr(error, "retry_after", None)
+    if retry is None:
+        response = getattr(error, "response", None)
+        headers = getattr(response, "headers", None) or {}
+        for key in ("Retry-After", "X-RateLimit-Reset-After"):
+            try:
+                retry = float(headers.get(key))
+                break
+            except (TypeError, ValueError):
+                continue
+    try:
+        return min(max(0.5, float(retry)), 15.0)
+    except (TypeError, ValueError):
+        return default
+
+
 class Invcrole(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -95,32 +114,45 @@ class Invcrole(commands.Cog):
             print(f"Error in on_voice_state_update: {e}")
 
     async def add_role_with_retry(self, member, role, reason, retries=5):
-        attempt = 0
-        while attempt < retries:
-            try:
-                await member.add_roles(role, reason=reason)
-                break
-            except discord.errors.RateLimited as e:
-                retry_after = e.retry_after if hasattr(e, 'retry_after') else 1
-                await asyncio.sleep(retry_after)
-            except discord.HTTPException as e:
-                print(f"Error adding role: {e}")
-                break
-            attempt += 1
+        await self._apply_role(member, role, reason, add=True, retries=retries)
 
     async def remove_role_with_retry(self, member, role, reason, retries=5):
-        attempt = 0
-        while attempt < retries:
+        await self._apply_role(member, role, reason, add=False, retries=retries)
+
+    async def _apply_role(self, member, role, reason, *, add, retries):
+        """Apply one voice-role change, respecting Discord's 429 window.
+
+        A global 429 surfaces as a plain HTTPException, so the old code broke
+        out immediately and printed the same error on every voice event. Wait
+        for the reported window (bounded) before retrying instead.
+        """
+        waited = 0.0
+        for _ in range(max(1, retries)):
             try:
-                await member.remove_roles(role, reason=reason)
-                break
-            except discord.errors.RateLimited as e:
-                retry_after = e.retry_after if hasattr(e, 'retry_after') else 1
-                await asyncio.sleep(retry_after)
-            except discord.HTTPException as e:
-                print(f"Error removing role: {e}")
-                break
-            attempt += 1
+                if add:
+                    await member.add_roles(role, reason=reason)
+                else:
+                    await member.remove_roles(role, reason=reason)
+                return
+            except discord.errors.RateLimited as error:
+                wait = _rate_limit_wait(error)
+            except discord.Forbidden as error:
+                print(
+                    f"Missing permissions to {'add' if add else 'remove'} "
+                    f"role: {error}"
+                )
+                return
+            except discord.HTTPException as error:
+                if getattr(error, "status", None) != 429:
+                    print(f"Error {'adding' if add else 'removing'} role: {error}")
+                    return
+                wait = _rate_limit_wait(error)
+            if waited + wait > 30.0:
+                print("VC role update still rate limited; skipping this event")
+                return
+            waited += wait
+            print(f"VC role rate limited; retrying in {wait:.1f}s")
+            await asyncio.sleep(wait)
 
 async def setup(bot):
     await bot.add_cog(Invcrole(bot))

@@ -20,7 +20,7 @@ from discord.ext import commands
 
 DEFAULT_CHANNEL_ID = 1531581881928384532
 MAX_FIELD = 1020
-SEND_SPACING = 0.45  # stay under Discord's 5 messages / 5 seconds per channel
+SEND_SPACING = 1.1  # Discord allows 5 messages / 5 seconds per channel
 
 RED = 0xED4245
 ORANGE = 0xE67E22
@@ -59,6 +59,24 @@ def _skip_other_bots():
     return (os.getenv("AUDIT_LOG_SKIP_OTHER_BOTS", "") or "").strip().lower() in (
         "1", "true", "yes", "on",
     )
+
+
+def _retry_after(error, default=0.0):
+    """Seconds Discord asked us to wait, from a 429 or a client-side limit."""
+    retry = getattr(error, "retry_after", None)
+    if retry is None:
+        response = getattr(error, "response", None)
+        headers = getattr(response, "headers", None) or {}
+        for key in ("Retry-After", "X-RateLimit-Reset-After"):
+            try:
+                retry = float(headers.get(key))
+                break
+            except (TypeError, ValueError):
+                continue
+    try:
+        return max(0.0, float(retry))
+    except (TypeError, ValueError):
+        return default
 
 
 def _clip(value, limit=MAX_FIELD):
@@ -188,7 +206,15 @@ class AuditTrail(commands.Cog):
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                print(f"[audit] could not send log: {type(error).__name__}")
+                status = getattr(error, "status", None)
+                detail = f"{type(error).__name__}"
+                if status is not None:
+                    detail += f" {status}"
+                print(f"[audit] could not send log: {detail}")
+                if status == 429 or isinstance(error, discord.RateLimited):
+                    # Back off for the window Discord reported; the fixed
+                    # spacing below then keeps the channel under 5/5s again.
+                    await asyncio.sleep(min(_retry_after(error, 5.0), 30.0))
             finally:
                 self._queue.task_done()
             # Space sends out so a purge cannot trip the channel rate limit.
