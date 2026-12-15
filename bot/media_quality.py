@@ -142,6 +142,82 @@ def _codec_rank(fmt):
     return 0
 
 
+def _stream_size(stream, duration):
+    """Best-effort byte size for one yt-dlp format, or ``None`` if unknown."""
+    size = stream.get("filesize") or stream.get("filesize_approx")
+    if not size and stream.get("tbr") and duration:
+        size = stream["tbr"] * 1000 * duration / 8
+    return size
+
+
+def _video_rank(stream):
+    """Sort key for a video-only stream: closest to 720p short edge, then H.264.
+
+    Shorts are portrait, so ``height`` is the long edge (1280 for 720p). Use the
+    short edge (``min(width, height)``) so 720p landscape and 720p portrait rank
+    the same and the 1080p-vertical stream does not win by accident.
+    """
+    height = stream.get("height") or 0
+    width = stream.get("width") or 0
+    short_edge = min(height, width) if height and width else height
+    distance = abs(short_edge - 720) if short_edge else 10 ** 6
+    return (
+        distance,
+        -_codec_rank(stream),
+        -(stream.get("fps") or 0),
+        -(stream.get("tbr") or 0),
+    )
+
+
+def _audio_rank(stream):
+    """Prefer AAC so the merge into an mp4 needs no extra conversion."""
+    codec = str(stream.get("acodec") or "").lower()
+    return (0 if codec.startswith("mp4a") else 1, -(stream.get("tbr") or 0))
+
+
+def youtube_budgeted_format(info, limit):
+    """Pick an explicit ``video+audio`` pair that fits one Discord upload.
+
+    yt-dlp applies ``max_filesize`` after it has already chosen a format, so a
+    720p Short whose video stream is over budget aborts that download and still
+    saves the audio track. That leaves only an ``.m4a`` behind, which is why a
+    Short "sometimes" fails while shorter/smaller ones work. Choosing the pair
+    up front lets the same attempt drop to 480p (or another rendition) instead.
+    """
+    duration = info.get("duration") or 0
+    formats = info.get("formats") or []
+    videos = [
+        fmt for fmt in formats
+        if fmt.get("url")
+        and str(fmt.get("vcodec") or "none") != "none"
+        and str(fmt.get("acodec") or "none") == "none"
+    ]
+    audios = [
+        fmt for fmt in formats
+        if fmt.get("url")
+        and str(fmt.get("acodec") or "none") != "none"
+        and str(fmt.get("vcodec") or "none") == "none"
+    ]
+    if not videos or not audios:
+        return None
+
+    videos.sort(key=_video_rank)
+    audios.sort(key=_audio_rank)
+    # Leave a small margin for container overhead and size estimates.
+    budget = limit * 0.99
+    for video in videos:
+        video_size = _stream_size(video, duration)
+        if not video_size or video_size > budget:
+            continue
+        for audio in audios:
+            audio_size = _stream_size(audio, duration)
+            if not audio_size:
+                continue
+            if video_size + audio_size <= budget:
+                return f'{video["format_id"]}+{audio["format_id"]}'
+    return None
+
+
 def fitting_formats(info, limit):
     candidates = []
     for fmt in info.get("formats") or [info]:
@@ -234,8 +310,44 @@ def download_youtube_video(ydl, url, limit, *, compress=True):
     DASH, so restricting the search to pre-muxed formats loses the best quality
     and sometimes every playable format.
     """
-    info = ydl.extract_info(url, download=True)
+    # Extract once without downloading so the rendition can be chosen against
+    # the upload budget before yt-dlp applies max_filesize to the wrong stream.
+    info = ydl.extract_info(url, download=False)
     if not isinstance(info, dict):
+        return None
+    selection = youtube_budgeted_format(info, limit)
+    if selection:
+        print(f"[InstaDL] budgeted YouTube formats {selection} for {url}")
+        ydl.params["format"] = selection
+        # YoutubeDL caches the compiled selector at construction time, so
+        # updating params alone would keep the original (over-budget) choice.
+        ydl.format_selector = ydl.build_format_selector(selection)
+    info = ydl.process_ie_result(info, download=True)
+    if not isinstance(info, dict):
+        return None
+
+    # A max_filesize abort can leave an audio-only file behind. Never post that
+    # as a video; report a failure so another egress/route can be tried.
+    streams = [
+        item for item in info.get("requested_downloads") or []
+        if isinstance(item, dict)
+    ]
+    if streams and all(
+        str(item.get("vcodec")) == "none"
+        and str(item.get("acodec") or "none") != "none"
+        for item in streams
+    ):
+        print(f"[InstaDL] yt-dlp produced audio only for {url}; discarding")
+        stale = [info.get("filepath"), info.get("_filename")]
+        stale.extend(
+            item.get("filepath") or item.get("_filename") for item in streams
+        )
+        for candidate in stale:
+            if candidate and os.path.isfile(candidate):
+                try:
+                    os.remove(candidate)
+                except OSError:
+                    pass
         return None
 
     candidates = []

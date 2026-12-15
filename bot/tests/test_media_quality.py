@@ -10,6 +10,7 @@ from media_quality import (
     fitting_formats,
     is_valid_video,
     upload_budget,
+    youtube_budgeted_format,
 )
 
 
@@ -94,11 +95,55 @@ class MediaQualityTests(unittest.TestCase):
             with open(path, "wb") as output:
                 output.write(b"x" * 50)
             class Downloader:
+                params = {}
                 def extract_info(self, url, download):
+                    self.extracted_without_download = download is False
+                    return {"formats": []}
+                def process_ie_result(self, info, download):
                     return {"requested_downloads": [{"filepath": path}]}
+            downloader = Downloader()
             self.assertEqual(
-                download_youtube_video(Downloader(), "video", 100), path
+                download_youtube_video(downloader, "video", 100), path
             )
+            self.assertTrue(downloader.extracted_without_download)
+
+    def test_youtube_picks_a_pair_that_fits_before_downloading(self):
+        formats = [
+            {"format_id": "136", "url": "u136", "width": 720, "height": 1280,
+             "vcodec": "avc1.4d401f", "acodec": "none", "filesize": 13_400_000},
+            {"format_id": "779", "url": "u779", "width": 608, "height": 1080,
+             "vcodec": "vp9", "acodec": "none", "filesize": 6_100_000},
+            {"format_id": "135", "url": "u135", "width": 480, "height": 854,
+             "vcodec": "avc1.4d401f", "acodec": "none", "filesize": 7_220_000},
+            {"format_id": "140", "url": "u140", "vcodec": "none",
+             "acodec": "mp4a.40.2", "filesize": 1_750_000},
+            {"format_id": "251", "url": "u251", "vcodec": "none",
+             "acodec": "opus", "filesize": 1_400_000},
+        ]
+        info = {"duration": 34, "formats": formats}
+        # 720p is 13.4 MB, so the 608-wide VP9 stream wins over 480p.
+        self.assertEqual(youtube_budgeted_format(info, 9_500_000), "779+140")
+        # With enough budget the 720p H.264 stream is preferred again.
+        self.assertEqual(youtube_budgeted_format(info, 20_000_000), "136+140")
+        # Without the higher rendition, 480p still fits.
+        without = {"duration": 34, "formats": [formats[0], formats[2], formats[3]]}
+        self.assertEqual(youtube_budgeted_format(without, 9_500_000), "135+140")
+
+    def test_youtube_audio_only_result_is_discarded(self):
+        with tempfile.TemporaryDirectory() as folder:
+            audio = os.path.join(folder, "audio.m4a")
+            with open(audio, "wb") as output:
+                output.write(b"\x00\x00\x00\x18ftypM4A " + b"\x00" * 2000)
+            class Downloader:
+                params = {}
+                def extract_info(self, url, download):
+                    return {"formats": []}
+                def process_ie_result(self, info, download):
+                    return {"requested_downloads": [
+                        {"filepath": audio, "vcodec": "none", "acodec": "mp4a.40.2"},
+                    ]}
+            self.assertIsNone(download_youtube_video(Downloader(), "video", 100))
+            self.assertFalse(os.path.exists(audio))
 
     def test_youtube_oversized_merge_is_compressed_and_source_removed(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -109,7 +154,10 @@ class MediaQualityTests(unittest.TestCase):
             with open(compressed, "wb") as output:
                 output.write(b"x" * 80)
             class Downloader:
+                params = {}
                 def extract_info(self, url, download):
+                    return {"formats": []}
+                def process_ie_result(self, info, download):
                     return {"requested_downloads": [{"filepath": source}]}
             with patch("media_quality.compress_to_budget", return_value=compressed) as encode:
                 result = download_youtube_video(Downloader(), "video", 100)
@@ -123,7 +171,10 @@ class MediaQualityTests(unittest.TestCase):
             with open(source, "wb") as output:
                 output.write(b"x" * 200)
             class Downloader:
+                params = {}
                 def extract_info(self, url, download):
+                    return {"formats": []}
+                def process_ie_result(self, info, download):
                     return {"requested_downloads": [{"filepath": source}]}
             with patch("media_quality.compress_to_budget", return_value=None):
                 self.assertIsNone(download_youtube_video(Downloader(), "video", 100))
@@ -131,7 +182,10 @@ class MediaQualityTests(unittest.TestCase):
 
     def test_youtube_without_a_downloaded_file_returns_none(self):
         class Downloader:
+            params = {}
             def extract_info(self, url, download):
+                return {"formats": []}
+            def process_ie_result(self, info, download):
                 return {"requested_downloads": []}
         self.assertIsNone(download_youtube_video(Downloader(), "video", 100))
 
