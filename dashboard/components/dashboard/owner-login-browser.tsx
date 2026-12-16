@@ -102,7 +102,7 @@ export default function OwnerLoginBrowser({ service }: { service: "youtube" | "d
             setViewport({ width: result.viewport.width, height: result.viewport.height });
           }
           if (result.running) await refresh();
-        } else if (action === "stop" || action === "save" || action === "paste") {
+        } else if (action === "stop" || action === "save" || action === "paste" || action === "clear") {
           setRunning(false);
           setImage("");
           setPage("");
@@ -178,6 +178,7 @@ export default function OwnerLoginBrowser({ service }: { service: "youtube" | "d
       <Button variant="outline" disabled={busy || !running} onClick={() => action(service)}>Return to {label}</Button>
       <Button disabled={busy || !running} onClick={() => action("save")}>Save session and close</Button>
       <Button variant="outline" disabled={busy || !running} onClick={() => action("stop")}>Close browser</Button>
+      <Button variant="outline" disabled={busy} onClick={() => action("clear")}>Clear saved session</Button>
     </div>
     <p role="status" className="text-sm text-[var(--panel-muted)]">{busy ? "Working…" : message}</p>
     {running && page && <p className="truncate text-xs text-[var(--panel-muted)]" title={page}>{page}</p>}

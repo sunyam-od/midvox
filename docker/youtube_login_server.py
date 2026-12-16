@@ -172,7 +172,7 @@ def saved_page_html(label):
         "height:100vh;font-family:system-ui,sans-serif;background:#0f1115;color:#e8f0d0'>"
         "<div style='text-align:center'>"
         f"<h1 style='font-size:22px;margin:0 0 8px'>{label} session saved</h1>"
-        "<p style='margin:0;color:#9aa39a'>Close this browser, then redeploy the full bot.</p>"
+        "<p style='margin:0;color:#9aa39a'>Close this browser; the new session is ready.</p>"
         "</div></body>"
     )
     return "data:text/html;charset=utf-8," + urllib.parse.quote(html)
@@ -873,6 +873,52 @@ class LoginBrowser:
                 return value
         return None
 
+    @staticmethod
+    def stop_account_worker():
+        """Restart the bump worker so it drops a cached or cleared login."""
+        pid_file = Path("/tmp/midvox-bump-worker.pid")
+        if not pid_file.exists():
+            return
+        try:
+            pid = int(pid_file.read_text())
+            if b"bump_sidecar.py" in Path(f"/proc/{pid}/cmdline").read_bytes():
+                os.kill(pid, signal.SIGTERM)
+        except (OSError, ValueError):
+            pass
+
+    async def clear_saved_session(self):
+        """Forget the saved login locally and in MongoDB, and reset the browser."""
+        await self.stop()
+        self.purge_profile()
+        backup_cleared = False
+        try:
+            from youtube_session_store import clear as clear_saved_login
+            await asyncio.to_thread(clear_saved_login, self.kind)
+            backup_cleared = True
+        except Exception as exc:
+            message = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            print(
+                f"[{self.kind}-login] could not clear MongoDB backup: {message}",
+                flush=True,
+            )
+        if self.kind == "discord":
+            self.stop_account_worker()
+        else:
+            try:
+                self.restart_cobalt()
+            except Exception:
+                pass
+        label = "Instagram" if self.kind == "instagram" else self.kind.title()
+        if backup_cleared:
+            return (
+                f"{label} saved session cleared. Open the browser to sign in "
+                "with a new account."
+            )
+        return (
+            f"Could not clear the saved {label} session completely. "
+            "Check MONGO_URI, then click Clear saved session again."
+        )
+
     async def persist_discord_login(self, token):
         """Validate and store a Discord user token; return (account, backed_up)."""
         session = self.session
@@ -916,14 +962,7 @@ class LoginBrowser:
             backed_up = False
         if backed_up:
             # The bump worker caches its login; restart it to pick this one up.
-            pid_file = Path("/tmp/midvox-bump-worker.pid")
-            if pid_file.exists():
-                try:
-                    pid = int(pid_file.read_text())
-                    if b"bump_sidecar.py" in Path(f"/proc/{pid}/cmdline").read_bytes():
-                        os.kill(pid, signal.SIGTERM)
-                except (OSError, ValueError):
-                    pass
+            self.stop_account_worker()
         return account, bool(backed_up)
 
     async def maybe_autosave_discord(self):
@@ -1444,6 +1483,11 @@ class LoginBrowser:
                     await self.stop()
                 elif action == "status":
                     return web.json_response(self.login_status())
+                elif action == "clear":
+                    message = await self.clear_saved_session()
+                    status = self.login_status()
+                    status["message"] = message
+                    return web.json_response(status)
                 elif action != "paste" and not self.socket:
                     raise BrowserUnavailable("Open the login browser first.")
                 elif action == "click":

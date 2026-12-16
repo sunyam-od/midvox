@@ -21,13 +21,32 @@ class SessionStoreTests(unittest.TestCase):
         self.contents = json.dumps({"youtube": ["SID=test-session"]})
         self.path.write_text(self.contents)
         self.records = {}
-        collection = SimpleNamespace(
-            find_one=lambda query: self.records.get(query["_id"]),
-            replace_one=lambda query, value, upsert: self.records.update({query["_id"]: value}),
-        )
+        self.legacy_records = {}
+        def collection_for(store):
+            def delete_many(query):
+                ids = (query or {}).get("_id")
+                if isinstance(ids, dict) and isinstance(ids.get("$in"), list):
+                    for key in list(store):
+                        if key in ids["$in"]:
+                            store.pop(key, None)
+                else:
+                    store.clear()
+            return SimpleNamespace(
+                find_one=lambda query: store.get(query["_id"]),
+                replace_one=lambda query, value, upsert: store.update({query["_id"]: value}),
+                delete_one=lambda query: store.pop(query.get("_id"), None),
+                delete_many=delete_many,
+            )
+        user_collection = collection_for(self.records)
+        legacy_collection = collection_for(self.legacy_records)
         class Client:
             def __init__(client, *args, **kwargs):
-                client.midvox = SimpleNamespace(owner_login_sessions=collection)
+                client._databases = {
+                    "midvox": SimpleNamespace(owner_login_sessions=legacy_collection),
+                    "midvox_users": SimpleNamespace(owner_login_sessions=user_collection),
+                }
+            def __getitem__(client, name):
+                return client._databases[name]
             def __enter__(client):
                 return client
             def __exit__(client, *args):
@@ -41,7 +60,8 @@ class SessionStoreTests(unittest.TestCase):
         self.module.start()
         self.addCleanup(self.module.stop)
         self.env = patch.dict(os.environ, {"MONGO_URI": "test", "NEXTAUTH_SECRET": "test-encryption-secret",
-            "OWNER_IDS": "1410320300129652932", "DISCORD_CLIENT_ID": "old-bot", "COOKIE_PATH": str(self.path)})
+            "OWNER_IDS": "1410320300129652932", "DISCORD_CLIENT_ID": "old-bot", "COOKIE_PATH": str(self.path),
+            "MONGO_DB_NAME": "midvox", "USER_DB_NAME": "midvox_users", "SYSTEM_DB_NAME": "midvox"})
         self.env.start()
         self.addCleanup(self.env.stop)
 
@@ -97,6 +117,33 @@ class SessionStoreTests(unittest.TestCase):
         saved = json.loads(self.path.read_text())
         self.assertEqual(saved["youtube"], ["SID=youtube-after"])
         self.assertEqual(saved["instagram"], ["sessionid=instagram-backup"])
+
+    def test_clear_removes_only_that_services_local_and_backed_up_session(self):
+        self.path.write_text(json.dumps({
+            "youtube": ["SID=youtube-session"],
+            "instagram": ["sessionid=instagram-session"],
+        }))
+        with patch.dict(os.environ, {"OWNER_IDS": ""}):
+            self.assertTrue(store.transfer(kind="youtube"))
+        self.assertIn("youtube:old-bot", self.records)
+
+        self.assertTrue(store.clear("youtube"))
+
+        saved = json.loads(self.path.read_text())
+        self.assertNotIn("youtube", saved)
+        self.assertEqual(saved["instagram"], ["sessionid=instagram-session"])
+        self.assertNotIn("youtube:old-bot", self.records)
+        self.assertNotIn("youtube:owner:1410320300129652932", self.records)
+
+    def test_clear_discord_removes_local_file_and_both_backup_identities(self):
+        contents = json.dumps({"token": "private-discord-session", "id": "123", "login_method": "browser-v2"})
+        self.path.write_text(contents)
+        with patch.object(store, "Path", return_value=self.path):
+            self.assertTrue(store.transfer(kind="discord"))
+            self.assertTrue(self.path.exists())
+            self.assertTrue(store.clear("discord"))
+        self.assertFalse(self.path.exists())
+        self.assertNotIn("discord:owner:1410320300129652932", self.records)
 
     def test_youtube_restore_keeps_the_instagram_session(self):
         self.path.write_text(json.dumps({

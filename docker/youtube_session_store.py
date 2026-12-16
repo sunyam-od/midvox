@@ -218,6 +218,52 @@ def transfer(restore=False, kind="youtube"):
     return True
 
 
+def clear(kind):
+    """Remove one service's local credential and encrypted MongoDB backup."""
+    if kind not in KINDS:
+        raise ValueError("Unsupported login kind")
+    path = _path(kind)
+    if kind == "discord":
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+    else:
+        try:
+            store = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            store = {}
+        if not isinstance(store, dict):
+            store = {}
+        store.pop(kind, None)
+        # YouTube and Instagram share one cookie file. Keep the other service.
+        temporary = path.with_suffix(".pending")
+        temporary.write_text(json.dumps(store), encoding="utf-8")
+        try:
+            temporary.chmod(0o600)
+        except OSError:
+            pass
+        temporary.replace(path)
+
+    uri = (os.getenv("MONGO_URI") or "").strip().strip('"').strip("'")
+    if not uri:
+        return True
+    from pymongo import MongoClient
+    user_db, system_db = _database_names()
+    identities = session_ids(kind)
+    with MongoClient(
+        uri,
+        serverSelectionTimeoutMS=5000,
+        connectTimeoutMS=5000,
+        socketTimeoutMS=5000,
+    ) as client:
+        for database in {user_db, system_db}:
+            client[database].owner_login_sessions.delete_many(
+                {"_id": {"$in": identities}}
+            )
+    return True
+
+
 if __name__ == "__main__":
     try:
         for kind in KINDS:
