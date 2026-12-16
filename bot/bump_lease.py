@@ -1,13 +1,17 @@
-"""One live bump session per account across every running container.
+"""One live bump session across every running container.
 
-Render keeps the previous container alive while the new one starts, so a normal
-deploy briefly runs two bump workers. Both connect to Discord's gateway with the
-same user token, and Discord treats the duplicate session as suspicious and
-invalidates the token. A short lease in MongoDB makes exactly one worker the
-owner; the others wait instead of connecting.
+A deploy briefly runs the old and new containers together. Both connect to
+Discord's gateway with the same account, and Discord treats the duplicate
+session as suspicious and invalidates the user token. A short lease in MongoDB
+makes exactly one worker the owner; the others wait instead of connecting.
+
+The lease key is deliberately stable and is not derived from the user token.
+Rotating USER_TOKEN while an old container was still alive used to produce two
+different lease keys, so both containers connected with the same account and
+Discord revoked it. Set BUMP_LEASE_KEY only when two separate deployments need
+to bump different accounts against the same MongoDB database.
 """
 
-import hashlib
 import os
 import socket
 import uuid
@@ -32,11 +36,14 @@ def _mongo_client():
 
 
 class BumpLease:
-    """A MongoDB-backed lease keyed by a hash of the token (never the token)."""
+    """A MongoDB-backed lease shared by every worker for this deployment."""
 
-    def __init__(self, token):
-        digest = hashlib.sha256((token or "").encode()).hexdigest()[:16]
-        self.id = f"discord:{digest}"
+    def __init__(self, token=None):
+        # token is accepted for existing callers; the lease key stays stable
+        # across rotations so two live gateways cannot coexist.
+        # Keep the key independent of the token so rotating USER_TOKEN cannot
+        # let an old and a new container hold two live gateways at once.
+        self.id = (os.getenv("BUMP_LEASE_KEY") or "discord:bump").strip()
         self.owner = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         database = (
             (os.getenv("MONGO_DB_NAME") or "midvox").strip().strip('"').strip("'")
