@@ -156,7 +156,33 @@ echo "Discord client fingerprint: ${DISCORD_USER_AGENT}"
 # narrowed to two height attempts on a single ffmpeg thread. The dashboard heap
 # is capped and the heavy Discord desktop client is left off; the small
 # aiohttp bump Gateway still runs unless BUMP_ENABLED=0.
+# Detect the container memory limit so a stale 512 MB flag does not keep
+# cookies and Cobalt disabled after moving to a larger Railway instance.
+container_memory_mb() {
+  local limit=""
+  if [ -r /sys/fs/cgroup/memory.max ]; then
+    limit="$(cat /sys/fs/cgroup/memory.max 2>/dev/null || true)"
+  elif [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
+    limit="$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || true)"
+  fi
+  case "$limit" in
+    ""|max) ;;
+    *)
+      if [[ "$limit" =~ ^[0-9]+$ ]] && [ "$limit" -lt 1099511627776 ]; then
+        echo $((limit / 1048576))
+        return
+      fi
+      ;;
+  esac
+  awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null || true
+}
+DETECTED_MEMORY_MB="$(container_memory_mb)"
+echo "Container memory limit: ${DETECTED_MEMORY_MB:-unknown} MB"
 LOW_MEMORY="${MIDVOX_LOW_MEMORY:-${LOW_MEMORY:-0}}"
+if [ "$LOW_MEMORY" = "1" ] && [ -n "$DETECTED_MEMORY_MB" ] && [ "$DETECTED_MEMORY_MB" -ge 900 ]; then
+  echo "Normal mode: container has ${DETECTED_MEMORY_MB} MB RAM; ignoring MIDVOX_LOW_MEMORY=1."
+  LOW_MEMORY=0
+fi
 export MIDVOX_LOW_MEMORY="$LOW_MEMORY"
 if [ "$LOW_MEMORY" = "1" ]; then
   if [ "${COBALT_ENABLED:-0}" != "1" ]; then
