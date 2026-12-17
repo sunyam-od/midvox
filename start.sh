@@ -272,7 +272,21 @@ if [ "$RUN_BUMP" = "1" ]; then
         sleep 15
       elif [ "$sidecar_exit" = "78" ]; then
         echo "WARNING: Discord account login required; use Admin Panel > Discord login or update USER_TOKEN. Main services remain running." >&2
-        sleep 60
+        # Do not hammer Discord with a revoked user token every minute. Wait
+        # until the dashboard saves a new login (the file changes) or a long
+        # backoff expires, then try once more.
+        LOGIN_FILE=/tmp/midvox-discord-login.json
+        LOGIN_STAMP="$(stat -c %Y "$LOGIN_FILE" 2>/dev/null || echo 0)"
+        WAITED=0
+        while [ "$WAITED" -lt 900 ]; do
+          sleep 5
+          WAITED=$((WAITED + 5))
+          NOW_STAMP="$(stat -c %Y "$LOGIN_FILE" 2>/dev/null || echo 0)"
+          if [ "$NOW_STAMP" != "$LOGIN_STAMP" ]; then
+            echo "New Discord login saved; restarting the account worker." >&2
+            break
+          fi
+        done
       else
         echo "WARNING: Optional account worker exited ($sidecar_exit); retrying in 5s." >&2
         sleep 5

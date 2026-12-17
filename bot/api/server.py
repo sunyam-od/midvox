@@ -259,12 +259,55 @@ def create_app() -> FastAPI:
 
     @app.get("/health", summary="Health Check", description="Performs a health check for container orchestration and uptime monitoring.")
     async def health():
+        # Report the deployed revision and media stack even while the bot is
+        # offline, so a bad bot token can be diagnosed without the dashboard.
+        base_runtime = {
+            **_runtime_info(),
+            **_memory_info(),
+            **_warp_status(),
+            # Render/Railway expose the deployed revision. Showing it here
+            # makes it obvious whether a restart picked up the latest push.
+            "commit": (
+                os.getenv("RAILWAY_GIT_COMMIT_SHA")
+                or os.getenv("RENDER_GIT_COMMIT")
+                or ""
+            ).strip()[:12],
+            "discord_browser_version": (
+                os.getenv("DISCORD_BROWSER_VERSION") or ""
+            ).strip(),
+            "low_memory": (os.getenv("MIDVOX_LOW_MEMORY") or "0").strip(),
+            "container_memory_mb": (
+                os.getenv("MIDVOX_CONTAINER_MEMORY_MB") or ""
+            ).strip(),
+            "youtube_cookies": youtube_cookie_status(),
+            "cobalt_disabled": (os.getenv("COBALT_DISABLED") or "0").strip(),
+            "cobalt_local": bool((os.getenv("COBALT_API_URL") or "").strip()),
+            **_warp_proxy_info(),
+            "ytdlp_proxy": bool(
+                (os.getenv("YTDLP_PROXY") or os.getenv("MEDIA_PROXY_URL") or "").strip()
+            ),
+            "ytdlp_warp_fallback": not (
+                (os.getenv("YTDLP_DISABLE_WARP") or "").strip().lower()
+                in ("1", "true", "yes", "on")
+            ),
+            "youtube_session_server": bool((os.getenv("YOUTUBE_SESSION_SERVER") or "").strip()),
+            "bump_worker_file": os.path.exists("/tmp/midvox-bump-worker.pid"),
+            "discord_login_file": os.path.exists("/tmp/midvox-discord-login.json"),
+        }
         try:
             bot = get_bot()
         except HTTPException:
-            return {"status": "starting", "detail": "Bot instance not yet initialized"}
+            return {
+                "status": "starting",
+                "detail": "Bot instance not yet initialized",
+                "runtime": base_runtime,
+            }
         if bot.user is None or not bot.is_ready():
-            return {"status": "starting", "detail": "Bot not yet connected to Discord"}
+            return {
+                "status": "starting",
+                "detail": "Bot not yet connected to Discord",
+                "runtime": base_runtime,
+            }
         return {
             "status": "ok",
             "bot_id": str(bot.user.id),
@@ -281,41 +324,11 @@ def create_app() -> FastAPI:
                 ),
             },
             "runtime": {
-                **_runtime_info(),
-                **_memory_info(),
-                **_warp_status(),
-                # Render exposes the deployed revision. Showing it here makes
-                # it obvious whether a restart picked up the latest push.
-                "commit": (
-                    os.getenv("RAILWAY_GIT_COMMIT_SHA")
-                    or os.getenv("RENDER_GIT_COMMIT")
-                    or ""
-                ).strip()[:12],
-                "discord_browser_version": (
-                    os.getenv("DISCORD_BROWSER_VERSION") or ""
-                ).strip(),
-                "low_memory": (os.getenv("MIDVOX_LOW_MEMORY") or "0").strip(),
-                "container_memory_mb": (
-                    os.getenv("MIDVOX_CONTAINER_MEMORY_MB") or ""
-                ).strip(),
-                "youtube_cookies": youtube_cookie_status(),
-                "cobalt_disabled": (os.getenv("COBALT_DISABLED") or "0").strip(),
-                "cobalt_local": bool((os.getenv("COBALT_API_URL") or "").strip()),
-                **_warp_proxy_info(),
-                "ytdlp_proxy": bool(
-                    (os.getenv("YTDLP_PROXY") or os.getenv("MEDIA_PROXY_URL") or "").strip()
-                ),
-                "ytdlp_warp_fallback": not (
-                    (os.getenv("YTDLP_DISABLE_WARP") or "").strip().lower()
-                    in ("1", "true", "yes", "on")
-                ),
-                "youtube_session_server": bool((os.getenv("YOUTUBE_SESSION_SERVER") or "").strip()),
+                **base_runtime,
                 "message_content_intent": bool(
                     getattr(getattr(bot, "intents", None), "message_content", False)
                 ),
                 "media_cog_loaded": bot.get_cog("InstaDownloader") is not None,
-                "bump_worker_file": os.path.exists("/tmp/midvox-bump-worker.pid"),
-                "discord_login_file": os.path.exists("/tmp/midvox-discord-login.json"),
             },
         }
 
