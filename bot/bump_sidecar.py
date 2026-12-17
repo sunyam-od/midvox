@@ -6,7 +6,7 @@ import json
 import os
 import random
 import signal
-import string
+import time
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -18,7 +18,10 @@ from account_session import configured_account_token, saved_browser_account
 
 TOKEN = configured_account_token()
 CHANNEL_ID = os.environ.get("BUMP_CHANNEL_ID", "")
-INTERVAL = int(os.getenv("BUMP_INTERVAL", "600"))
+INTERVAL = max(60, int(os.getenv("BUMP_INTERVAL", "600")))
+# A fixed period is the easiest automation signal. Attempts land anywhere in
+# this window, and one in ten waits noticeably longer to break up the rhythm.
+INTERVAL_MAX = max(INTERVAL, int(os.getenv("BUMP_INTERVAL_MAX", str(INTERVAL * 2))))
 DISBOARD_APP_ID = "302050872383242240"
 BROWSER_USER_AGENT = (
     os.getenv("DISCORD_USER_AGENT")
@@ -81,8 +84,33 @@ USER_GATEWAY_READY_FILE = os.getenv(
 )
 
 
+_DISCORD_EPOCH_MS = 1420070400000
+
+
 def nonce() -> str:
-    return "".join(random.choices(string.digits, k=18))
+    """Return a Discord-style snowflake nonce for the interaction.
+
+    Real clients send a snowflake (timestamp plus worker/process/increment
+    bits), not an arbitrary digit string. Keeping the same shape removes one
+    of the differences Discord can use to spot an automated /bump.
+    """
+    timestamp = int(time.time() * 1000) - _DISCORD_EPOCH_MS
+    return str(
+        (timestamp << 22)
+        | (random.getrandbits(5) << 17)
+        | (random.getrandbits(5) << 12)
+        | random.getrandbits(12)
+    )
+
+
+def next_delay() -> float:
+    """Pick a fresh bump delay inside the configured jitter window."""
+    delay = random.uniform(INTERVAL, INTERVAL_MAX)
+    # Occasionally wait a lot longer so the schedule never settles into a
+    # predictable cadence that a bot check can key on.
+    if random.random() < 0.1:
+        delay += random.uniform(INTERVAL * 0.5, INTERVAL)
+    return delay
 
 
 class InvalidCredential(RuntimeError):
@@ -233,9 +261,18 @@ async def send_bump(session: aiohttp.ClientSession, headers: dict) -> None:
         "nonce": nonce(),
     }
 
+    # A person does not submit the command the instant the channel and command
+    # index load. Pause briefly and vary the pause on every attempt.
+    await asyncio.sleep(random.uniform(1.5, 7.5))
+
     async with session.post(f"{API_BASE}/interactions", headers=headers, json=payload) as r:
         body = await r.text()
         print(f"[bump] interaction {r.status} {body}", flush=True)
+        if r.status == 401:
+            raise InvalidCredential(
+                "Discord rejected the bump account login (HTTP 401). "
+                "Sign in again in Admin Panel > Discord login."
+            )
         if r.status == 429:
             try:
                 retry = float(json.loads(body).get("retry_after", 10))
@@ -842,16 +879,24 @@ async def loop():
         "X-Debug-Options": "bugReporterEnabled",
     }
     print(
-        f"[bump] start channel={CHANNEL_ID} random interval {INTERVAL}-{INTERVAL * 1.5:g}s",
+        f"[bump] start channel={CHANNEL_ID} random interval "
+        f"{INTERVAL}-{INTERVAL_MAX}s",
         flush=True,
     )
+    # Deploys must not fire an interaction the instant the process starts;
+    # that restart-then-bump pattern is itself a bot signal.
+    first_delay = random.uniform(30, min(INTERVAL, 300))
+    print(f"[bump] first attempt in {first_delay:.1f}s", flush=True)
+    await asyncio.sleep(first_delay)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
         while True:
             try:
                 await send_bump(session, headers)
+            except InvalidCredential:
+                raise
             except Exception as e:
                 print(f"[bump] error: {e}", flush=True)
-            delay = random.uniform(INTERVAL, INTERVAL * 1.5)
+            delay = next_delay()
             print(f"[bump] next attempt in {delay:.1f}s", flush=True)
             await asyncio.sleep(delay)
 

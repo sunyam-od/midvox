@@ -45,3 +45,19 @@ class BumpAccountTests(unittest.IsolatedAsyncioTestCase):
             await worker.heartbeat(socket, 30, [None], [False])
         socket.close.assert_awaited_once()
         socket.send_json.assert_not_awaited()
+
+    def test_interaction_nonce_looks_like_a_discord_snowflake(self):
+        values = {worker.nonce() for _ in range(25)}
+        self.assertEqual(len(values), 25)
+        for value in values:
+            self.assertTrue(value.isdigit())
+            self.assertGreaterEqual(len(value), 18)
+            self.assertLessEqual(len(value), 20)
+
+    def test_bump_delay_stays_inside_the_jitter_window(self):
+        for _ in range(200):
+            delay = worker.next_delay()
+            self.assertGreaterEqual(delay, worker.INTERVAL)
+            self.assertLessEqual(
+                delay, worker.INTERVAL_MAX + worker.INTERVAL
+            )
