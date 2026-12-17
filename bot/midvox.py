@@ -47,7 +47,24 @@ os.environ["JISHAKU_FORCE_PAGINATOR"] = "True"
 
 from dotenv import load_dotenv
 load_dotenv()
-TOKEN = os.getenv("TOKEN")
+
+
+def _bot_token():
+    """Normalize the token pasted into Railway.
+
+    Copy/paste routinely adds a newline, wrapping quotes, or a ``Bot `` prefix.
+    discord.py accepts none of those and reports them as "Improper token",
+    which is indistinguishable from a revoked token in the logs.
+    """
+    value = (os.getenv("TOKEN") or "").strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1].strip()
+    if value.lower().startswith("bot "):
+        value = value[4:].strip()
+    return value
+
+
+TOKEN = _bot_token()
 
 # --- Configuration ---
 # Optional deployment-specific channels. Leave unset to disable the matching
