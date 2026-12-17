@@ -70,10 +70,13 @@ def _header_value(saved, kind):
 def _usable_saved_login(kind, saved):
     """Return True unless the provider definitively rejects the saved login.
 
-    Network failures are treated as "unknown, keep it" so a brief outage never
-    throws away a good session. A 401/403 (or a YouTube page that is still
-    logged out) means the credential is dead, and restoring it would make
-    downloads fail while the dashboard claims a session is saved.
+    Boot validation runs before the WARP tunnel is up, so a datacenter IP can
+    return consent pages, bot checks, rate limits or 5xx errors that say
+    nothing about the credential. Keep the saved login unless the response is
+    unambiguous: Discord only rejects with 401, YouTube only when it redirects
+    to Google's sign-in page, and Instagram rejects with 401 or a signed-out
+    200 response. Restoring a possibly good session is safer than discarding it
+    and leaving downloads anonymous until the owner signs in again.
     """
     try:
         if kind == "discord":
@@ -84,7 +87,7 @@ def _usable_saved_login(kind, saved):
                 "https://discord.com/api/v10/users/@me",
                 {"Authorization": token, "User-Agent": _DISCORD_UA},
             )
-            return status == 0 or status == 200
+            return status != 401
         header = _header_value(saved, kind)
         if not header:
             return False
@@ -94,7 +97,11 @@ def _usable_saved_login(kind, saved):
                 {"Cookie": header, "X-IG-App-ID": "1217981644879628",
                  "User-Agent": _INSTAGRAM_UA},
             )
-            return status == 0 or (status == 200 and b'"user"' in body)
+            if status == 401:
+                return False
+            if status == 200:
+                return b'"user"' in body
+            return True
         status, final_url, body = _fetch(
             "https://www.youtube.com/account",
             {"Cookie": header, "User-Agent": _DESKTOP_UA,
@@ -102,14 +109,7 @@ def _usable_saved_login(kind, saved):
         )
         if status == 0:
             return True
-        if "accounts.google.com" in final_url:
-            return False
-        compact = body.replace(b" ", b"").replace(b"\n", b"")
-        return (
-            b'"LOGGED_IN":true' in compact
-            or b'"SIGNED_IN":true' in compact
-            or b"Sign out" in body
-        )
+        return "accounts.google.com" not in (final_url or "").lower()
     except Exception:
         return True
 

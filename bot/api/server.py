@@ -17,6 +17,7 @@ from utils.config import *
 from api.routes import bot, guilds, admin, billing
 from api.dependencies import verify_api_key, limiter, get_bot
 from api.db_manager import db_manager
+from media_cookies import youtube_cookie_status
 
 # Configure logging
 logger = logging.getLogger("api_request_logs")
@@ -285,11 +286,19 @@ def create_app() -> FastAPI:
                 **_warp_status(),
                 # Render exposes the deployed revision. Showing it here makes
                 # it obvious whether a restart picked up the latest push.
-                "commit": (os.getenv("RENDER_GIT_COMMIT") or "").strip()[:12],
+                "commit": (
+                    os.getenv("RAILWAY_GIT_COMMIT_SHA")
+                    or os.getenv("RENDER_GIT_COMMIT")
+                    or ""
+                ).strip()[:12],
                 "discord_browser_version": (
                     os.getenv("DISCORD_BROWSER_VERSION") or ""
                 ).strip(),
                 "low_memory": (os.getenv("MIDVOX_LOW_MEMORY") or "0").strip(),
+                "container_memory_mb": (
+                    os.getenv("MIDVOX_CONTAINER_MEMORY_MB") or ""
+                ).strip(),
+                "youtube_cookies": youtube_cookie_status(),
                 "cobalt_disabled": (os.getenv("COBALT_DISABLED") or "0").strip(),
                 "cobalt_local": bool((os.getenv("COBALT_API_URL") or "").strip()),
                 **_warp_proxy_info(),

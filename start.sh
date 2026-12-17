@@ -178,6 +178,7 @@ container_memory_mb() {
 }
 DETECTED_MEMORY_MB="$(container_memory_mb)"
 echo "Container memory limit: ${DETECTED_MEMORY_MB:-unknown} MB"
+export MIDVOX_CONTAINER_MEMORY_MB="${DETECTED_MEMORY_MB:-}"
 LOW_MEMORY="${MIDVOX_LOW_MEMORY:-${LOW_MEMORY:-0}}"
 if [ "$LOW_MEMORY" = "1" ] && [ -n "$DETECTED_MEMORY_MB" ] && [ "$DETECTED_MEMORY_MB" -ge 900 ]; then
   echo "Normal mode: container has ${DETECTED_MEMORY_MB} MB RAM; ignoring MIDVOX_LOW_MEMORY=1."

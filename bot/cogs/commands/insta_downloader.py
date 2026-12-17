@@ -26,6 +26,7 @@ from media_cookies import (
     instagram_cookie_header,
     instagram_credentials,
     youtube_cookie_file,
+    youtube_cookie_status,
 )
 from media_quality import (
     DEFAULT_UPLOAD_LIMIT_BYTES,
@@ -797,11 +798,32 @@ class InstaDownloader(commands.Cog):
             if use_cookies is None:
                 use_cookies = not low_memory or _env_flag("YTDLP_YOUTUBE_COOKIES")
                 if low_memory and not use_cookies:
-                    print(
-                        "[InstaDL] YouTube cookies disabled: the JS challenge "
-                        "solver exceeds this instance's memory headroom"
-                    )
+                    cookie_state = youtube_cookie_status()
+                    if cookie_state["present"]:
+                        print(
+                            "[InstaDL] YouTube cookies disabled in low-memory mode "
+                            f"(available source={cookie_state['source']}); set "
+                            "YTDLP_YOUTUBE_COOKIES=1 to force them on a larger instance"
+                        )
+                    else:
+                        print(
+                            "[InstaDL] YouTube cookies disabled: the JS challenge "
+                            "solver exceeds this instance's memory headroom"
+                        )
             cookie_file = youtube_cookie_file() if use_cookies else None
+            if use_cookies:
+                cookie_state = youtube_cookie_status()
+                if cookie_file:
+                    print(
+                        "[InstaDL] YouTube cookies enabled "
+                        f"source={cookie_state['source']} "
+                        f"count={cookie_state['cookies']}"
+                    )
+                else:
+                    print(
+                        "[InstaDL] YouTube cookies enabled but no saved or "
+                        "configured cookies were found"
+                    )
 
             # Portrait Shorts report height as the long edge (1080x1920 =>
             # height 1920), so a numeric height cap removes every format and
@@ -869,14 +891,21 @@ class InstaDownloader(commands.Cog):
             # direct route and any configured proxies stay as fallbacks.
             cookie_clients = list(clients) if clients else ["web_safari"]
             anon_clients = list(clients) if clients else ["visionos", "android", "mweb"]
-            node_ready = bool(_js_runtime())
+            js_config = _js_runtime()
+            node_ready = bool(js_config)
             # Node cannot finish the challenge in this instance (it aborts
             # against the heap cap after ~25s), and yt-dlp then continues with
             # the same anonymous clients anyway. Skip the solver when no login
             # is used so a download does not pay that dead time first.
-            js_config = _js_runtime()
             if low_memory and cookie_file is None:
                 js_config = {}
+            if cookie_file and not node_ready:
+                print(
+                    "[InstaDL] YouTube cookies skipped: the JS challenge "
+                    "runtime is unavailable, so signed-in clients would only "
+                    "return storyboards",
+                    flush=True,
+                )
             direct_egress = next(
                 (egress for name, egress in egresses if name == "direct"), {},
             )
@@ -892,6 +921,16 @@ class InstaDownloader(commands.Cog):
                     "direct+cookies",
                     youtube_options(direct_egress, cookie_clients, cookie_file),
                 )
+                if warp_egress is not None:
+                    add(
+                        "warp+cookies",
+                        youtube_options(warp_egress, cookie_clients, cookie_file),
+                    )
+                for name, egress in proxy_egresses:
+                    add(
+                        f"{name}+cookies",
+                        youtube_options(egress, cookie_clients, cookie_file),
+                    )
             if warp_egress is not None:
                 add("warp", youtube_options(warp_egress, anon_clients))
             add("direct", youtube_options(direct_egress, anon_clients))
@@ -1272,13 +1311,28 @@ class InstaDownloader(commands.Cog):
             # On this instance the anonymous WARP tunnel is the route, so a
             # bot-check while it is down is not something the owner can fix by
             # connecting a session.
-            cookies_usable = bool(youtube_cookie_file()) and (
+            cookie_state = youtube_cookie_status() if source == "youtube" else {}
+            cookies_saved = bool(cookie_state.get("present"))
+            cookies_enabled = (
                 not _env_flag("MIDVOX_LOW_MEMORY")
                 or _env_flag("YTDLP_YOUTUBE_COOKIES")
             )
-            if (
+            if source == "youtube" and cookies_saved and not cookies_enabled:
+                text = (
+                    "YouTube blocked the anonymous route, and the saved "
+                    "cookies cannot run in low-memory mode. Set "
+                    "`YTDLP_YOUTUBE_COOKIES=1` on an instance with enough RAM, "
+                    "then try this link again."
+                )
+            elif source == "youtube" and cookies_saved:
+                text = (
+                    "YouTube refused the saved cookies. The session may have "
+                    "expired; sign in again from Admin Panel → YouTube login, "
+                    "then try this link again."
+                )
+            elif (
                 source == "youtube"
-                and not cookies_usable
+                and not cookies_enabled
                 and not _warp_proxy_url()
             ):
                 text = (

@@ -7,12 +7,19 @@ supported shape here once and keep the result in the temp directory.
 """
 
 import base64
+import hashlib
 import json
 import os
 import tempfile
 
 _HEADER = "# Netscape HTTP Cookie File"
-_SAVED = {}
+_SAVED = set()
+
+_YOUTUBE_AUTH_COOKIES = {
+    "SID", "HSID", "SSID", "APISID", "SAPISID", "LOGIN_INFO",
+    "__Secure-1PSID", "__Secure-1PAPISID", "__Secure-1PSIDTS",
+    "__Secure-3PSID", "__Secure-3PAPISID", "__Secure-3PSIDTS",
+}
 
 
 def _first_env(*names):
@@ -21,6 +28,14 @@ def _first_env(*names):
         if value:
             return value
     return ""
+
+
+def _first_env_named(*names):
+    for name in names:
+        value = os.getenv(name, "").strip()
+        if value:
+            return name, value
+    return "", ""
 
 
 def _cookie_domain(value, default):
@@ -105,6 +120,8 @@ def _decode_base64(content):
 def cookie_file_from_value(raw, default_domain, *, allow_path=True):
     """Return Netscape cookie text for one of the supported input shapes."""
     raw = (raw or "").strip()
+    if raw.lower().startswith("cookie:"):
+        raw = raw.split(":", 1)[1].strip()
     if not raw:
         return None
 
@@ -130,19 +147,45 @@ def cookie_file_from_value(raw, default_domain, *, allow_path=True):
 def _write_cookie_file(prefix, content):
     if not content:
         return None
-    key = (prefix, content)
-    cached = _SAVED.get(key)
-    if cached and os.path.isfile(cached):
-        return cached
-    path = os.path.join(tempfile.gettempdir(), f"{prefix}-cookies.txt")
-    with open(path, "w", encoding="utf-8", newline="\n") as output:
-        output.write(content)
+    # Content-addressed paths keep a cache entry from pointing at a file that
+    # another cookie update has overwritten. Otherwise saving a fresh dashboard
+    # session could still hand yt-dlp the previous cookies.
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+    path = os.path.join(
+        tempfile.gettempdir(), f"{prefix}-cookies-{digest}.txt"
+    )
+    if path in _SAVED and os.path.isfile(path):
+        return path
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f"{prefix}-", suffix=".tmp", dir=tempfile.gettempdir()
+    )
     try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-    _SAVED[key] = path
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as output:
+            output.write(content)
+        try:
+            os.chmod(temporary, 0o600)
+        except OSError:
+            pass
+        os.replace(temporary, path)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    _SAVED.add(path)
     return path
+
+
+def _cookie_names(content):
+    names = set()
+    for line in (content or "").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) == 7:
+            names.add(fields[5].strip())
+    return names
 
 
 def _session_header(kind):
@@ -181,48 +224,90 @@ def instagram_session_header():
     return _session_header("instagram")
 
 
+def _youtube_cookie_content():
+    """Return (Netscape cookie text, source) for the owner's YouTube login.
+
+    A session saved from the dashboard is the newest credential the owner has
+    provided, so it wins over stale Railway YT_COOKIES/YOUTUBE_COOKIES values
+    that would otherwise keep shadowing it forever.
+    """
+    header = youtube_session_header()
+    saved = (
+        cookie_file_from_value(header, ".youtube.com", allow_path=False)
+        if header else None
+    )
+    if saved and (_cookie_names(saved) & _YOUTUBE_AUTH_COOKIES):
+        return saved, "saved"
+    env_name, raw = _first_env_named("YT_COOKIES", "YOUTUBE_COOKIES")
+    env = cookie_file_from_value(raw, ".youtube.com") if raw else None
+    if env:
+        return env, f"env:{env_name}"
+    if saved:
+        return saved, "saved"
+    return None, ""
+
+
+def youtube_cookie_source():
+    """Name the active cookie source without exposing cookie values."""
+    return _youtube_cookie_content()[1]
+
+
+def youtube_cookie_status():
+    """Describe whether yt-dlp can use a YouTube login, without secrets."""
+    content, source = _youtube_cookie_content()
+    if not content:
+        return {"source": "", "present": False, "cookies": 0}
+    return {
+        "source": source,
+        "present": True,
+        "cookies": len(_cookie_names(content)),
+    }
+
+
 def youtube_cookie_file():
     """Return a Netscape cookie file for yt-dlp, or None when unavailable."""
-    raw = _first_env("YT_COOKIES", "YOUTUBE_COOKIES")
-    content = cookie_file_from_value(raw, ".youtube.com") if raw else None
-    if not content:
-        header = youtube_session_header()
-        content = cookie_file_from_value(header, ".youtube.com", allow_path=False) if header else None
+    content, _source = _youtube_cookie_content()
     return _write_cookie_file("midvox-youtube", content)
 
 
-def instagram_cookie_header():
-    raw = _first_env(
+def _instagram_cookie_content():
+    header = instagram_session_header()
+    saved = (
+        cookie_file_from_value(header, ".instagram.com", allow_path=False)
+        if header else None
+    )
+    if saved and "sessionid" in _cookie_names(saved):
+        return saved, "saved"
+    env_name, raw = _first_env_named(
         "INSTAGRAM_COOKIES", "IG_COOKIES",
         "INSTAGRAM_COOKIE_FILE", "IG_COOKIE_FILE",
     )
-    if raw:
-        content = cookie_file_from_value(raw, ".instagram.com")
-        if content:
-            pairs = []
-            for line in content.splitlines():
-                if line.startswith("#") or not line.strip():
-                    continue
-                fields = line.split("\t")
-                if len(fields) == 7:
-                    domain = fields[0].lstrip("#").lstrip(".").lower()
-                    if domain == "instagram.com" or domain.endswith(".instagram.com"):
-                        pairs.append(f"{fields[5]}={fields[6]}")
-            if pairs:
-                return "; ".join(pairs)
-    # The dashboard login browser saves its session into the same store as
-    # YouTube. Use it when no Railway variable is configured.
-    return instagram_session_header()
+    env = cookie_file_from_value(raw, ".instagram.com") if raw else None
+    if env:
+        return env, f"env:{env_name}"
+    if saved:
+        return saved, "saved"
+    return None, ""
+
+
+def instagram_cookie_header():
+    content, _source = _instagram_cookie_content()
+    if not content:
+        return ""
+    pairs = []
+    for line in content.splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        fields = line.split("\t")
+        if len(fields) == 7:
+            domain = fields[0].lstrip("#").lstrip(".").lower()
+            if domain == "instagram.com" or domain.endswith(".instagram.com"):
+                pairs.append(f"{fields[5]}={fields[6]}")
+    return "; ".join(pairs)
 
 
 def instagram_cookie_file():
-    raw = _first_env("INSTAGRAM_COOKIES", "IG_COOKIES", "INSTAGRAM_COOKIE_FILE", "IG_COOKIE_FILE")
-    content = cookie_file_from_value(raw, ".instagram.com") if raw else None
-    if not content:
-        header = instagram_session_header()
-        content = cookie_file_from_value(
-            header, ".instagram.com", allow_path=False
-        ) if header else None
+    content, _source = _instagram_cookie_content()
     return _write_cookie_file("midvox-instagram", content)
 
 

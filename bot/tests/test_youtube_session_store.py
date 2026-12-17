@@ -64,6 +64,20 @@ class SessionStoreTests(unittest.TestCase):
             "MONGO_DB_NAME": "midvox", "USER_DB_NAME": "midvox_users", "SYSTEM_DB_NAME": "midvox"})
         self.env.start()
         self.addCleanup(self.env.stop)
+        # Restore validates the credential over the network. Keep the suite
+        # deterministic: a valid-looking 200 for every provider unless a test
+        # overrides _fetch to exercise a specific rejection.
+        self.fetch = patch.object(
+            store,
+            "_fetch",
+            return_value=(
+                200,
+                "https://www.youtube.com/account",
+                b'{"user": {}}',
+            ),
+        )
+        self.fetch.start()
+        self.addCleanup(self.fetch.stop)
 
     def test_session_survives_host_and_bot_change_and_stays_encrypted(self):
         self.assertTrue(store.transfer())
@@ -159,3 +173,43 @@ class SessionStoreTests(unittest.TestCase):
         saved = json.loads(self.path.read_text())
         self.assertEqual(saved["youtube"], ["SID=youtube-backup"])
         self.assertEqual(saved["instagram"], ["sessionid=instagram-after"])
+
+    def test_discord_restore_only_rejects_401(self):
+        saved = {"token": "private-discord-session"}
+        with patch.object(store, "_fetch", return_value=(401, "", b"")):
+            self.assertFalse(store._usable_saved_login("discord", saved))
+        for status in (0, 200, 403, 429, 500):
+            with patch.object(store, "_fetch", return_value=(status, "", b"")):
+                self.assertTrue(
+                    store._usable_saved_login("discord", saved), status
+                )
+
+    def test_youtube_restore_keeps_login_unless_redirected_to_google(self):
+        saved = {"youtube": ["SID=test-session"]}
+        for final_url, body in (
+            ("https://www.youtube.com/account", b"consent"),
+            ("https://www.youtube.com/account", b""),
+            ("https://www.youtube.com/account", b"Sign in"),
+        ):
+            with patch.object(store, "_fetch", return_value=(200, final_url, body)):
+                self.assertTrue(store._usable_saved_login("youtube", saved))
+        with patch.object(
+            store,
+            "_fetch",
+            return_value=(302, "https://accounts.google.com/ServiceLogin", b""),
+        ):
+            self.assertFalse(store._usable_saved_login("youtube", saved))
+
+    def test_instagram_restore_rejects_only_definitive_signed_out(self):
+        saved = {"instagram": ["sessionid=test-session"]}
+        with patch.object(store, "_fetch", return_value=(401, "", b"")):
+            self.assertFalse(store._usable_saved_login("instagram", saved))
+        with patch.object(store, "_fetch", return_value=(200, "", b"{}")):
+            self.assertFalse(store._usable_saved_login("instagram", saved))
+        with patch.object(store, "_fetch", return_value=(200, "", b'{"user": {}}')):
+            self.assertTrue(store._usable_saved_login("instagram", saved))
+        for status in (0, 403, 429, 500):
+            with patch.object(store, "_fetch", return_value=(status, "", b"")):
+                self.assertTrue(
+                    store._usable_saved_login("instagram", saved), status
+                )

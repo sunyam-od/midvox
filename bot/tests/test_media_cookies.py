@@ -6,9 +6,12 @@ import unittest
 from unittest.mock import patch
 
 from media_cookies import (
+    _write_cookie_file,
     cookie_file_from_value,
     instagram_cookie_header,
     youtube_cookie_file,
+    youtube_cookie_source,
+    youtube_cookie_status,
 )
 
 
@@ -104,6 +107,52 @@ class CookieConversionTests(unittest.TestCase):
                     instagram_cookie_header(),
                     "sessionid=dashboard; csrftoken=csrf",
                 )
+
+    def test_dashboard_youtube_session_wins_over_stale_env(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = os.path.join(folder, "cookies.json")
+            with open(store, "w", encoding="utf-8") as output:
+                json.dump({"youtube": ["SID=saved-session; HSID=saved-hsid"]}, output)
+            with patch.dict(os.environ, {
+                "COOKIE_PATH": store,
+                "YT_COOKIES": "SID=stale-env",
+            }, clear=True):
+                status = youtube_cookie_status()
+                path = youtube_cookie_file()
+                with open(path, encoding="utf-8") as cookie_file:
+                    content = cookie_file.read()
+        self.assertEqual(status["source"], "saved")
+        self.assertEqual(status["cookies"], 2)
+        self.assertIn("SID\tsaved-session", content)
+        self.assertNotIn("stale-env", content)
+
+    def test_env_cookies_are_used_when_saved_session_is_not_a_login(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = os.path.join(folder, "cookies.json")
+            with open(store, "w", encoding="utf-8") as output:
+                json.dump({"youtube": ["PREF=language=en"]}, output)
+            with patch.dict(os.environ, {
+                "COOKIE_PATH": store,
+                "YOUTUBE_COOKIES": "SID=env-session",
+            }, clear=True):
+                self.assertEqual(youtube_cookie_source(), "env:YOUTUBE_COOKIES")
+                path = youtube_cookie_file()
+                with open(path, encoding="utf-8") as cookie_file:
+                    content = cookie_file.read()
+        self.assertIn("SID\tenv-session", content)
+
+    def test_cookie_cache_path_changes_with_content(self):
+        first = _write_cookie_file("midvox-test", "SID=one\n")
+        second = _write_cookie_file("midvox-test", "SID=two\n")
+        self.assertNotEqual(first, second)
+        with open(first, encoding="utf-8") as cookie_file:
+            self.assertEqual(cookie_file.read(), "SID=one\n")
+        with open(second, encoding="utf-8") as cookie_file:
+            self.assertEqual(cookie_file.read(), "SID=two\n")
+
+    def test_cookie_prefix_is_stripped(self):
+        content = cookie_file_from_value("Cookie: SID=value", ".youtube.com")
+        self.assertIn("SID\tvalue", content)
 
 
 if __name__ == "__main__":
