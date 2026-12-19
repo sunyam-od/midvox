@@ -154,6 +154,14 @@ _VOLATILE_COOKIES = {
 }
 
 
+def _cookie_header_value(header, name):
+    for part in (header or "").split(";"):
+        key, separator, value = part.strip().partition("=")
+        if separator and key.strip() == name:
+            return value.strip()
+    return ""
+
+
 def stable_cookie_pairs(header):
     """Cookie pairs without short-lived values that rotate on every page load."""
     pairs = []
@@ -162,6 +170,23 @@ def stable_cookie_pairs(header):
         if separator and name and name not in _VOLATILE_COOKIES:
             pairs.append((name, value))
     return tuple(sorted(pairs))
+
+
+def instagram_session_token(header):
+    return _cookie_header_value(header, "sessionid")
+
+
+def session_changed(kind, header, previous):
+    """Return True only when the browser holds a different sign-in.
+
+    Instagram rotates ordinary cookies such as csrftoken or mid while the
+    login page loads. Comparing every cookie made that look like a completed
+    sign-in: the watcher saved the old session and navigated away from the
+    form before the owner could sign in. Only a changed sessionid counts.
+    """
+    if kind == "instagram":
+        return instagram_session_token(header) != instagram_session_token(previous)
+    return stable_cookie_pairs(header) != stable_cookie_pairs(previous)
 
 
 def saved_page_html(label):
@@ -296,7 +321,7 @@ def _instagram_domain(cookie):
 
 def instagram_cookie_header(cookies):
     selected = {c["name"]: c["value"] for c in cookies if _instagram_domain(c)}
-    if "sessionid" not in selected:
+    if not selected.get("sessionid"):
         raise ValueError("Finish signing in to Instagram before saving the session.")
     return "; ".join(f"{name}={value}" for name, value in selected.items())
 
@@ -376,7 +401,9 @@ def normalize_cookie_header(raw, kind):
         pairs = []
         for line in text.splitlines():
             line = line.rstrip("\r")
-            if not line.strip() or line.lstrip().startswith("#"):
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_"):]
+            elif not line.strip() or line.lstrip().startswith("#"):
                 continue
             parts = line.split("\t")
             if len(parts) < 7:
@@ -400,7 +427,7 @@ def normalize_cookie_header(raw, kind):
         if "=" in part
     }
     if kind == "instagram":
-        if "sessionid" not in names:
+        if not instagram_session_token(text):
             raise ValueError("That does not look like an Instagram session (sessionid is missing).")
     elif not names & _GOOGLE_AUTH_COOKIES:
         raise ValueError("That does not look like a signed-in YouTube session (SID is missing).")
@@ -460,23 +487,98 @@ def validate_youtube_header(header):
     return True, ""
 
 
-def validate_instagram_header(header):
-    """Check that the cookies sign in to Instagram; return (ok, detail)."""
-    status, _, body = _fetch(
-        "https://i.instagram.com/api/v1/accounts/current_user/",
-        {"Cookie": header, "X-IG-App-ID": "1217981644879628",
-         "User-Agent": _INSTAGRAM_UA},
+_INSTAGRAM_WEB_APP_ID = "936619743392459"
+
+
+def _instagram_api_outcome(status, body):
+    """Classify an Instagram API response: True in, False out, None unknown."""
+    try:
+        payload = json.loads(body.decode("utf-8", "replace"))
+    except (AttributeError, UnicodeDecodeError, ValueError):
+        payload = None
+    if isinstance(payload, dict):
+        user = payload.get("user")
+        if isinstance(user, dict) and user:
+            return True
+        if payload.get("require_login") is True:
+            return False
+        if "user" in payload and not user:
+            return False
+    if status == 401:
+        return False
+    if status == 200:
+        # A JSON body without a user object is signed out only when it looks
+        # like an empty/ok account response. A 200 rate-limit or challenge body
+        # (and any HTML page) says nothing about the cookies.
+        if not isinstance(payload, dict) or not payload:
+            return None
+        if payload.get("status") == "ok":
+            return False
+        return None
+    return None
+
+
+def _instagram_validation_requests(header):
+    desktop = {
+        "Cookie": header,
+        "User-Agent": _DESKTOP_UA,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.instagram.com/",
+        "X-IG-App-ID": _INSTAGRAM_WEB_APP_ID,
+        "X-ASBD-ID": "129477",
+        "X-Requested-With": "XMLHttpRequest",
+        "X-IG-WWW-Claim": "0",
+    }
+    csrf = _cookie_header_value(header, "csrftoken")
+    if csrf:
+        desktop["X-CSRFToken"] = csrf
+    mobile = {
+        "Cookie": header,
+        "User-Agent": _INSTAGRAM_UA,
+        "X-IG-App-ID": "1217981644879628",
+    }
+    return (
+        ("https://www.instagram.com/api/v1/accounts/current_user/", desktop),
+        ("https://i.instagram.com/api/v1/accounts/current_user/", mobile),
     )
-    if status == 200 and b'"user"' in body:
-        return True, ""
-    if status in (401, 403):
-        return False, (
-            "Instagram rejected this sessionid (expired or copied from a signed-out "
-            "browser). Sign in at instagram.com and copy sessionid again."
-        )
-    if status == 0:
-        return False, "Instagram could not be reached to verify the session. Try again."
-    return False, f"Instagram rejected this session (HTTP {status})."
+
+
+def validate_instagram_header(header):
+    """Check that the cookies sign in to Instagram.
+
+    The web account endpoint is tried first with the same app headers the
+    downloader uses. The older mobile endpoint often answers generic 403
+    challenges from a hosted IP even for a valid web session, so an ambiguous
+    response returns ``(None, detail)`` instead of falsely rejecting a fresh
+    browser sign-in. ``(False, detail)`` is reserved for a definite sign-out.
+    """
+    statuses = []
+    rejection = ""
+    for url, headers in _instagram_validation_requests(header):
+        status, _, body = _fetch(url, headers, timeout=12)
+        statuses.append(status)
+        outcome = _instagram_api_outcome(status, body)
+        if outcome is True:
+            return True, ""
+        if outcome is False and not rejection:
+            if status == 401:
+                rejection = (
+                    "Instagram rejected this sessionid (expired or copied from a "
+                    "signed-out browser). Sign in at instagram.com and copy "
+                    "sessionid again."
+                )
+            else:
+                rejection = (
+                    "These cookies are not signed in to Instagram. Copy the "
+                    "Cookie header from an instagram.com request after signing in."
+                )
+    if rejection:
+        return False, rejection
+    if statuses and all(status == 0 for status in statuses):
+        return None, "Instagram could not be reached to verify the session."
+    last = next((status for status in reversed(statuses) if status), 0)
+    return None, f"Instagram could not verify the session right now (HTTP {last})."
 
 
 def validate_saved_header(kind, header):
@@ -639,7 +741,9 @@ class LoginBrowser:
             except (OSError, ValueError, TypeError, AttributeError):
                 saved = False
             message = (
-                "An Instagram session is saved. Sign in again here to replace it."
+                "An Instagram session is saved. If Instagram opens signed in to "
+                "the old account, press Clear saved session first, then open the "
+                "browser and sign in again."
                 if saved else
                 "No Instagram session saved. Sign in and save to enable Reel downloads."
             )
@@ -763,7 +867,7 @@ class LoginBrowser:
         # blank frame. Only a changed session counts as a completed login.
         stored = self.read_cookie_store().get(self.kind) or []
         previous = stored[0] if isinstance(stored, list) and stored else ""
-        if stable_cookie_pairs(header) == stable_cookie_pairs(previous):
+        if not session_changed(self.kind, header, previous):
             # Nothing new yet. Check less often so an idle page stays cheap.
             self.last_cookie_check = now + 1.5
             return
@@ -1553,8 +1657,11 @@ class LoginBrowser:
                     valid, detail = await asyncio.to_thread(
                         validate_saved_header, self.kind, header,
                     )
-                    if not valid:
+                    if valid is False:
                         raise ValueError(detail)
+                    warning = (
+                        f" Note: {detail}" if valid is None and detail else ""
+                    )
                     self.save_cookie_header(self.kind, header)
                     try:
                         from youtube_session_store import transfer
@@ -1571,7 +1678,7 @@ class LoginBrowser:
                         if restarted else
                         "yt-dlp will use the new session on the next download."
                     )
-                    return web.json_response({"message": f"{label} session saved and encrypted in MongoDB. It restores after redeploys or hosting changes when you keep the same database, NEXTAUTH_SECRET, and primary OWNER_IDS entry. {tail}"})
+                    return web.json_response({"message": f"{label} session saved and encrypted in MongoDB. It restores after redeploys or hosting changes when you keep the same database, NEXTAUTH_SECRET, and primary OWNER_IDS entry. {tail}{warning}"})
                 elif action == "paste":
                     if self.kind == "discord":
                         token = normalize_discord_token(data.get("cookies"))
@@ -1590,8 +1697,11 @@ class LoginBrowser:
                     valid, detail = await asyncio.to_thread(
                         validate_saved_header, self.kind, header,
                     )
-                    if not valid:
+                    if valid is False:
                         raise ValueError(detail)
+                    warning = (
+                        f" Note: {detail}" if valid is None and detail else ""
+                    )
                     self.save_cookie_header(self.kind, header)
                     try:
                         from youtube_session_store import transfer
@@ -1612,7 +1722,7 @@ class LoginBrowser:
                         if restarted else
                         "yt-dlp will use them on the next download."
                     )
-                    return web.json_response({"message": f"{label} cookies saved and encrypted in MongoDB. {tail}"})
+                    return web.json_response({"message": f"{label} cookies saved and encrypted in MongoDB. {tail}{warning}"})
                 else:
                     raise ValueError("Unsupported action")
                 return web.json_response(self.login_status())

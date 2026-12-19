@@ -95,6 +95,22 @@ class CookieConversionTests(unittest.TestCase):
             with patch.dict(os.environ, {"INSTAGRAM_COOKIE_FILE": path}, clear=True):
                 self.assertEqual(instagram_cookie_header(), "sessionid=abc")
 
+    def test_instagram_httponly_session_line_is_used(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "instagram.txt")
+            with open(path, "w", encoding="utf-8") as output:
+                output.write(
+                    "# Netscape HTTP Cookie File\n"
+                    "#HttpOnly_.instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc==\n"
+                    ".instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tcsrf\n"
+                )
+            with patch.dict(os.environ, {"INSTAGRAM_COOKIE_FILE": path}, clear=True):
+                self.assertEqual(
+                    instagram_cookie_header(),
+                    "sessionid=abc==; csrftoken=csrf",
+                )
+                self.assertEqual(instagram_cookie_status()["cookies"], 2)
+
     def test_dashboard_instagram_session_is_used_without_env(self):
         with tempfile.TemporaryDirectory() as folder:
             store = os.path.join(folder, "cookies.json")

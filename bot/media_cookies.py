@@ -96,6 +96,17 @@ def _header_to_netscape(content, default_domain):
     return _HEADER + "\n" + "\n".join(lines) + "\n" if lines else None
 
 
+def _netscape_fields(line):
+    """Split a Netscape cookie line, accepting the #HttpOnly_ prefix."""
+    text = line.rstrip("\r\n")
+    if text.startswith("#HttpOnly_"):
+        text = text[len("#HttpOnly_"):]
+    elif not text.strip() or text.lstrip().startswith("#"):
+        return None
+    fields = text.split("\t")
+    return fields if len(fields) == 7 else None
+
+
 def _looks_like_netscape(content):
     if not content:
         return False
@@ -104,7 +115,7 @@ def _looks_like_netscape(content):
         return False
     if content.lstrip().startswith(_HEADER):
         return True
-    return any(len(line.split("\t")) == 7 for line in lines[:10])
+    return any(_netscape_fields(line) for line in lines[:10])
 
 
 def _decode_base64(content):
@@ -180,10 +191,8 @@ def _write_cookie_file(prefix, content):
 def _cookie_names(content):
     names = set()
     for line in (content or "").splitlines():
-        if not line.strip() or line.startswith("#"):
-            continue
-        fields = line.split("\t")
-        if len(fields) == 7:
+        fields = _netscape_fields(line)
+        if fields:
             names.add(fields[5].strip())
     return names
 
@@ -296,13 +305,12 @@ def instagram_cookie_header():
         return ""
     pairs = []
     for line in content.splitlines():
-        if line.startswith("#") or not line.strip():
+        fields = _netscape_fields(line)
+        if not fields:
             continue
-        fields = line.split("\t")
-        if len(fields) == 7:
-            domain = fields[0].lstrip("#").lstrip(".").lower()
-            if domain == "instagram.com" or domain.endswith(".instagram.com"):
-                pairs.append(f"{fields[5]}={fields[6]}")
+        domain = fields[0].lstrip("#").lstrip(".").lower()
+        if domain == "instagram.com" or domain.endswith(".instagram.com"):
+            pairs.append(f"{fields[5].strip()}={fields[6].strip()}")
     return "; ".join(pairs)
 
 

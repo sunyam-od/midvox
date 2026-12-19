@@ -100,7 +100,20 @@ def _usable_saved_login(kind, saved):
             if status == 401:
                 return False
             if status == 200:
-                return b'"user"' in body
+                try:
+                    payload = json.loads(body.decode("utf-8", "replace"))
+                except (AttributeError, UnicodeDecodeError, ValueError):
+                    # An HTML challenge page is not proof the cookies signed out.
+                    return True
+                if not isinstance(payload, dict):
+                    return True
+                if payload.get("require_login") is True:
+                    return False
+                if "user" in payload:
+                    return payload.get("user") is not None
+                if payload.get("status") == "ok" or not payload:
+                    return False
+                return True
             return True
         status, final_url, body = _fetch(
             "https://www.youtube.com/account",

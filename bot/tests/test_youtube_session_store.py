@@ -213,3 +213,15 @@ class SessionStoreTests(unittest.TestCase):
                 self.assertTrue(
                     store._usable_saved_login("instagram", saved), status
                 )
+        with patch.object(
+            store, "_fetch", return_value=(200, "", b'{"user": null, "status": "ok"}')
+        ):
+            self.assertFalse(store._usable_saved_login("instagram", saved))
+        with patch.object(
+            store, "_fetch", return_value=(200, "", b"<html>challenge</html>")
+        ):
+            self.assertTrue(store._usable_saved_login("instagram", saved))
+        with patch.object(
+            store, "_fetch", return_value=(200, "", b'{"message": "checkpoint", "status": "fail"}')
+        ):
+            self.assertTrue(store._usable_saved_login("instagram", saved))
