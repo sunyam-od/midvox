@@ -41,7 +41,7 @@ _NO_COOKIE_HINT = (
 )
 # How long a rendition size probe may take. A HEAD/Range round trip is cheap,
 # but it must never delay the download on a slow CDN.
-PROBE_TIMEOUT = 4.0
+PROBE_TIMEOUT = 2.5
 MAX_PROBES = 4
 
 
@@ -105,7 +105,7 @@ def _mobile_headers(cookie_header):
     return headers
 
 
-def _json(url, headers, timeout=12):
+def _json(url, headers, timeout=8):
     request = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -273,7 +273,7 @@ def _rank_candidates(candidates, limit, cap):
     return ordered
 
 
-def api_payloads(shortcode, cookie_header, timeout=12, deadline=None):
+def api_payloads(shortcode, cookie_header, timeout=8, deadline=None):
     """Ask Instagram's API routes until one returns playable renditions."""
     media_id = shortcode_to_media_id(shortcode)
     payloads = []
@@ -332,7 +332,7 @@ def api_payloads(shortcode, cookie_header, timeout=12, deadline=None):
     return payloads
 
 
-def _download_media(url, cookie_header, cap, timeout):
+def _download_media(url, cookie_header, cap, timeout, *, deadline=None):
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return None
@@ -358,7 +358,9 @@ def _download_media(url, cookie_header, cap, timeout):
     keep = False
     try:
         request = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(request, timeout=max(15, timeout)) as response:
+        with urllib.request.urlopen(
+            request, timeout=max(1.0, float(timeout))
+        ) as response:
             length = response.headers.get("Content-Length", "")
             if length.isdigit() and int(length) > cap:
                 print("[InstaAPI] Reel is larger than the compression source cap")
@@ -367,6 +369,8 @@ def _download_media(url, cookie_header, cap, timeout):
             size = 0
             with os.fdopen(handle, "wb") as output:
                 while True:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError
                     chunk = response.read(256 * 1024)
                     if not chunk:
                         break
@@ -397,7 +401,7 @@ def _download_media(url, cookie_header, cap, timeout):
                 pass
 
 
-def download(shortcode, limit, *, cookie_header="", timeout=12, deadline=None):
+def download(shortcode, limit, *, cookie_header="", timeout=8, deadline=None):
     """Return a Reel path from Instagram's API, even when it needs compression.
 
     ``limit`` is the Discord upload budget. When a rendition already fits, it is
@@ -427,9 +431,10 @@ def download(shortcode, limit, *, cookie_header="", timeout=12, deadline=None):
     for candidate in _rank_candidates(candidates, limit, cap):
         if time.monotonic() >= deadline:
             break
+        remaining = max(1.0, deadline - time.monotonic())
         path = _download_media(
             candidate["url"], cookie_header, cap,
-            min(timeout, max(5, deadline - time.monotonic())),
+            min(timeout, remaining), deadline=deadline,
         )
         if path:
             try:

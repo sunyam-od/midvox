@@ -10,6 +10,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 
@@ -45,12 +46,20 @@ def video_url_from_html(page):
     return None
 
 
-def download(shortcode, limit, *, cookie_header="", timeout=25):
+def download(shortcode, limit, *, cookie_header="", timeout=10, deadline=None):
     """Download a public Reel through its embed page.
 
     Returns a temp file path, or ``None``. The file may exceed ``limit`` so the
     caller can compress the only rendition Instagram exposes.
     """
+    def _request_timeout():
+        if deadline is None:
+            return timeout
+        left = deadline - time.monotonic()
+        if left <= 0.25:
+            return None
+        return max(0.25, min(timeout, left))
+
     try:
         cap = source_cap(limit)
     except (TypeError, ValueError):
@@ -71,9 +80,13 @@ def download(shortcode, limit, *, cookie_header="", timeout=25):
         f"https://www.instagram.com/reel/{shortcode}/embed/captioned/",
         f"https://www.instagram.com/p/{shortcode}/embed/captioned/",
     ):
+        request_timeout = _request_timeout()
+        if request_timeout is None:
+            print("[InstaDL] Instagram embed budget exhausted")
+            break
         try:
             request = urllib.request.Request(page_url, headers=headers)
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with urllib.request.urlopen(request, timeout=request_timeout) as response:
                 page = response.read(2 * 1024 * 1024).decode("utf-8", "replace")
         except Exception as error:
             print(f"[InstaDL] Instagram embed page unavailable: {type(error).__name__}")
@@ -109,8 +122,12 @@ def download(shortcode, limit, *, cookie_header="", timeout=25):
     path = None
     keep = False
     try:
+        media_timeout = _request_timeout()
+        if media_timeout is None:
+            print("[InstaDL] Instagram embed budget exhausted")
+            return None
         request = urllib.request.Request(video_url, headers=media_headers)
-        with urllib.request.urlopen(request, timeout=max(15, timeout)) as response:
+        with urllib.request.urlopen(request, timeout=media_timeout) as response:
             length = response.headers.get("Content-Length", "")
             if length.isdigit() and int(length) > cap:
                 return None
@@ -118,6 +135,8 @@ def download(shortcode, limit, *, cookie_header="", timeout=25):
             with os.fdopen(handle, "wb") as output:
                 size = 0
                 while True:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError
                     chunk = response.read(128 * 1024)
                     if not chunk:
                         break

@@ -91,6 +91,22 @@ class CobaltClientTests(unittest.TestCase):
         self.assertEqual(qualities, ["max"])
         self.assertEqual(client.last_error.code, "error.api.fetch.rate")
 
+    def test_instagram_extraction_error_aborts_remaining_qualities(self):
+        client = self.client()
+        qualities = []
+
+        def request(url, quality, youtube_client, deadline):
+            qualities.append(quality)
+            return {"status": "error", "error": {"code": "error.api.fetch.fail"}}
+
+        with patch.object(client, "_request", side_effect=request):
+            self.assertIsNone(client.download(
+                "https://www.instagram.com/reel/abc/", 100, source="instagram",
+            ))
+
+        self.assertEqual(qualities, ["max"])
+        self.assertEqual(client.last_error.code, "error.api.fetch.fail")
+
     def test_request_forces_proxy_and_passes_client(self):
         client = self.client()
         response = MagicMock()

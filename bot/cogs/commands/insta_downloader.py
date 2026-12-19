@@ -194,10 +194,15 @@ def _trim_process_memory():
 
 
 # Instagram downloads are bounded per route so a single rate-limited fallback
-# cannot hold the "Downloading…" status open for minutes. YouTube keeps its
-# longer budget because yt-dlp may need to mint a fresh PoToken.
-INSTAGRAM_API_SECONDS = _env_seconds("INSTAGRAM_API_TIMEOUT", 45)
-INSTAGRAM_COBALT_SECONDS = _env_seconds("INSTAGRAM_COBALT_TIMEOUT", 40)
+# cannot hold the "Downloading…" status open for minutes. The routes share one
+# overall deadline and the fast public embed page runs before local Cobalt.
+# YouTube keeps its longer budget because yt-dlp may need to mint a fresh PoToken.
+INSTAGRAM_API_SECONDS = _env_seconds("INSTAGRAM_API_TIMEOUT", 20)
+INSTAGRAM_EMBED_SECONDS = _env_seconds("INSTAGRAM_EMBED_TIMEOUT", 18)
+INSTAGRAM_COBALT_SECONDS = _env_seconds("INSTAGRAM_COBALT_TIMEOUT", 15)
+INSTAGRAM_HOSTED_SECONDS = _env_seconds("INSTAGRAM_HOSTED_TIMEOUT", 20)
+INSTAGRAM_YTDLP_SECONDS = _env_seconds("INSTAGRAM_YTDLP_TIMEOUT", 30)
+INSTAGRAM_TOTAL_SECONDS = _env_seconds("INSTAGRAM_DOWNLOAD_TIMEOUT", 75)
 
 # A single hung yt-dlp/WARP call used to hold the shared download lock until the
 # process restarted, which looked like "downloads work once and then stop".
@@ -237,6 +242,8 @@ class InstaDownloader(commands.Cog):
         self._last_cobalt_error = None
         self._last_failure_reason = ""
         self._last_attempt_log = []
+        self._last_download_info = {}
+        self._pending_lock_wait_seconds = 0.0
         self._status_label = "Downloading"
         # Commercial quota cache. Plan lookups are cheap (one document per
         # guild) but the download listener runs on every media link, so keep a
@@ -673,7 +680,7 @@ class InstaDownloader(commands.Cog):
         except Exception as e:
             print(f"[InstaDL] cleanup error: {e}")
 
-    def _cobalt_download(self, url, upload_limit=None, source="youtube"):
+    def _cobalt_download(self, url, upload_limit=None, source="youtube", deadline_seconds=None):
         """Download through the bundled Cobalt instance.
 
         Cobalt extracts and proxies the media, so the bot never has to follow
@@ -690,9 +697,12 @@ class InstaDownloader(commands.Cog):
             # Instagram's extractor answers (or fails) quickly. Do not spend
             # the YouTube budget cycling qualities when the API/embed routes
             # can answer instead.
+            seconds = INSTAGRAM_COBALT_SECONDS
+            if deadline_seconds is not None:
+                seconds = max(1.0, min(seconds, float(deadline_seconds)))
             options = {
-                "deadline_seconds": INSTAGRAM_COBALT_SECONDS,
-                "request_timeout": min(15.0, INSTAGRAM_COBALT_SECONDS),
+                "deadline_seconds": seconds,
+                "request_timeout": min(10.0, seconds),
             }
         client = CobaltClient(base_url, os.getenv("COBALT_API_KEY", ""), **options)
         path = client.download(url, upload_limit, source=source)
@@ -700,10 +710,10 @@ class InstaDownloader(commands.Cog):
             self._last_cobalt_error = client.last_error
         return path
 
-    def _hosted_download(self, url, upload_limit, source):
+    def _hosted_download(self, url, upload_limit, source, deadline=None):
         try:
             return self._hosted_downloads.download(
-                url, upload_limit, source=source
+                url, upload_limit, source=source, deadline=deadline
             )
         except Exception as error:
             print(f"[InstaDL] hosted download failed: {type(error).__name__}")
@@ -939,8 +949,19 @@ class InstaDownloader(commands.Cog):
         else:
             cookie_file = instagram_cookie_file()
             username, password = instagram_credentials()
+            # Instagram extraction is lightweight compared with YouTube. Keep
+            # a dead CDN or extractor request from spending minutes inside
+            # yt-dlp's default retry ladder before another route is tried.
+            instagram_base = {
+                **base,
+                "socket_timeout": 10,
+                "retries": 1,
+                "fragment_retries": 1,
+                "extractor_retries": 1,
+                "file_access_retries": 1,
+            }
             for label, egress in egresses:
-                direct = {**base, **egress}
+                direct = {**instagram_base, **egress}
                 if cookie_file or username:
                     authenticated = dict(direct)
                     if cookie_file:
@@ -968,7 +989,8 @@ class InstaDownloader(commands.Cog):
                 attempt_seconds = float(os.getenv("YTDLP_SECONDS", "240"))
             except (TypeError, ValueError):
                 attempt_seconds = 240.0
-        deadline = time.monotonic() + max(30.0, attempt_seconds)
+        min_budget = 30.0 if source == "youtube" else 1.0
+        deadline = time.monotonic() + max(min_budget, attempt_seconds)
         auth_markers = (
             "sign in", "not a bot", "confirm you", "page needs to be reloaded",
             "login required", "cookies for the authentication",
@@ -1197,9 +1219,11 @@ class InstaDownloader(commands.Cog):
                 print(f"[InstaDL] could not delete source message {message.id}: {e}")
 
         succeeded = False
+        lock_wait_started = time.monotonic()
         try:
             # Serialize expensive extraction/encoding to bound peak memory.
             async with self._download_lock:
+                self._pending_lock_wait_seconds = time.monotonic() - lock_wait_started
                 try:
                     succeeded = bool(
                         await asyncio.wait_for(
@@ -1389,21 +1413,34 @@ class InstaDownloader(commands.Cog):
     async def _download_and_send_inner(self, message, url, config, source="instagram"):
         """Download through every available route, then repost the media inline.
 
-        Instagram first asks its own API with the owner session, then local
-        Cobalt, the public embed page, hosted Cobalt, and finally cookie-aware
-        yt-dlp. Anonymous Reels try the fast embed page first because datacenter
-        Cobalt/yt-dlp requests are usually rejected. YouTube tries yt-dlp with
-        the saved owner cookies first, then local Cobalt and hosted Cobalt as
-        fallbacks. Any route may return a file larger than the Discord budget;
-        it is compressed before upload instead of being discarded. Low-memory
-        deployments skip local Cobalt and compression so the container stays
-        under 512 MB.
+        Instagram asks its own API when a saved session exists, then tries the
+        public embed page before local Cobalt, hosted Cobalt, and cookie-aware
+        yt-dlp. All Instagram routes share one bounded deadline so a blocked
+        fallback cannot hold the status message open for minutes. YouTube tries
+        yt-dlp with the saved owner cookies first, then local Cobalt and hosted
+        Cobalt as fallbacks. Any route may return a file larger than the Discord
+        budget; it is compressed before upload instead of being discarded.
+        Low-memory deployments skip local Cobalt and compression so the container
+        stays under 512 MB.
         """
         loop = asyncio.get_running_loop()
+        started = time.monotonic()
         self._last_cobalt_error = None
         self._last_failure_reason = ""
+        self._last_download_info = {
+            "started_at": time.time(),
+            "source": source,
+            "status": "running",
+            "lock_wait_seconds": round(
+                float(getattr(self, "_pending_lock_wait_seconds", 0) or 0), 2
+            ),
+            "routes": [],
+        }
+        download_info = self._last_download_info
+        routes = download_info["routes"]
         file_path = None
         ytdlp_error = None
+        route_name = ""
         upload_limit = upload_budget(
             UPLOAD_LIMIT_BYTES, getattr(message.guild, "filesize_limit", None),
         )
@@ -1413,117 +1450,151 @@ class InstaDownloader(commands.Cog):
         )
         shortcode = url.rstrip("/").rsplit("/", 1)[-1] if source == "instagram" else ""
         instagram_cookies = instagram_cookie_header() if source == "instagram" else ""
+        cobalt_disabled = _env_flag("COBALT_DISABLED")
+        overall_deadline = (
+            started + INSTAGRAM_TOTAL_SECONDS if source == "instagram" else None
+        )
 
-        if source == "instagram" and instagram_cookies:
+        def instagram_budget(cap):
+            if overall_deadline is None:
+                return cap
+            return max(0.0, min(cap, overall_deadline - time.monotonic()))
+
+        async def attempt_route(name, func, *args, returns_pair=False, **kwargs):
+            entry = {"name": name, "ok": False, "seconds": 0.0}
+            routes.append(entry)
+            route_started = time.monotonic()
             try:
-                file_path = await loop.run_in_executor(
-                    None,
-                    partial(
+                result = await loop.run_in_executor(
+                    None, partial(func, *args, **kwargs)
+                )
+            except Exception as error:
+                entry["seconds"] = round(time.monotonic() - route_started, 2)
+                entry["error"] = type(error).__name__
+                print(f"[InstaDL] {name} route failed: {type(error).__name__}")
+                return (None, str(error)) if returns_pair else None
+            entry["seconds"] = round(time.monotonic() - route_started, 2)
+            if returns_pair:
+                path, error = (
+                    result if isinstance(result, tuple) and len(result) == 2
+                    else (result, None)
+                )
+                entry["ok"] = bool(path)
+                return path, error
+            entry["ok"] = bool(result)
+            return result
+
+        if source == "instagram":
+            if instagram_cookies:
+                budget = instagram_budget(INSTAGRAM_API_SECONDS)
+                if budget > 0.5:
+                    file_path = await attempt_route(
+                        "instagram_api",
                         download_instagram_api,
                         shortcode,
                         upload_limit,
                         cookie_header=instagram_cookies,
-                        deadline=time.monotonic() + INSTAGRAM_API_SECONDS,
-                    ),
-                )
-            except Exception as error:
-                print(f"[InstaDL] Instagram API route failed: {type(error).__name__}")
-            else:
-                if file_path:
-                    print("[InstaDL] Instagram API downloaded successfully")
-
-        # Anonymous Instagram traffic is usually rejected by Cobalt and yt-dlp
-        # from datacenter IPs. The public embed page is the fast route that
-        # still works, so try it before spending their full budget. With a
-        # saved session the API-first order above remains the fastest path.
-        embed_attempted = False
-        if not file_path and source == "instagram" and not instagram_cookies:
-            embed_attempted = True
-            try:
-                file_path = await loop.run_in_executor(
-                    None,
-                    partial(
-                        download_instagram_embed,
-                        shortcode,
-                        upload_limit,
-                        cookie_header=instagram_cookies,
-                    ),
-                )
-            except Exception as error:
-                print(f"[InstaDL] Instagram embed route failed: {type(error).__name__}")
-            else:
-                if file_path:
-                    print("[InstaDL] Instagram embed downloaded successfully")
-
-        cobalt_disabled = _env_flag("COBALT_DISABLED")
-
-        async def try_ytdlp():
-            nonlocal file_path, ytdlp_error
-            try:
-                file_path, ytdlp_error = await loop.run_in_executor(
-                    None, self._ytdlp_download, url, upload_limit, source,
-                )
-            except Exception as error:
-                ytdlp_error = str(error)
-                print(f"[InstaDL] yt-dlp route failed: {type(error).__name__}")
-            else:
-                if file_path:
-                    print(f"[InstaDL] yt-dlp downloaded {source} successfully")
-                else:
-                    print(
-                        f"[InstaDL] yt-dlp returned no media for {source} "
-                        f"({ytdlp_error or 'no error'})"
+                        deadline=time.monotonic() + budget,
                     )
+                    if file_path:
+                        route_name = "instagram_api"
+                        print("[InstaDL] Instagram API downloaded successfully")
 
-        # yt-dlp is the simplest route for YouTube and uses the saved owner
-        # cookies directly. Cobalt is now a fallback only: it is heavier on the
-        # 512 MB instance and depends on WARP/PoToken we no longer want on the
-        # hot path.
-        if source == "youtube":
-            await try_ytdlp()
-
-        if not file_path and not cobalt_disabled:
-            try:
-                file_path = await loop.run_in_executor(
-                    None, self._cobalt_download, url, upload_limit, source,
-                )
-            except Exception as error:
-                print(f"[InstaDL] local Cobalt route failed: {type(error).__name__}")
-
-        # With a saved session Cobalt can return a higher-quality rendition, so
-        # it runs before the embed page. The embed route already ran for
-        # anonymous links and must not be retried.
-        if not file_path and source == "instagram" and not embed_attempted:
-            embed_attempted = True
-            try:
-                file_path = await loop.run_in_executor(
-                    None,
-                    partial(
+            if not file_path:
+                budget = instagram_budget(INSTAGRAM_EMBED_SECONDS)
+                if budget > 0.5:
+                    file_path = await attempt_route(
+                        "instagram_embed",
                         download_instagram_embed,
                         shortcode,
                         upload_limit,
                         cookie_header=instagram_cookies,
-                    ),
-                )
-            except Exception as error:
-                print(f"[InstaDL] Instagram embed route failed: {type(error).__name__}")
-            else:
-                if file_path:
-                    print("[InstaDL] Instagram embed downloaded successfully")
+                        timeout=min(12.0, budget),
+                        deadline=time.monotonic() + budget,
+                    )
+                    if file_path:
+                        route_name = "instagram_embed"
+                        print("[InstaDL] Instagram embed downloaded successfully")
 
-        if not file_path:
-            file_path = await loop.run_in_executor(
-                None, self._hosted_download, url, upload_limit, source,
+            if not file_path and not cobalt_disabled:
+                budget = instagram_budget(INSTAGRAM_COBALT_SECONDS)
+                if budget > 0.5:
+                    file_path = await attempt_route(
+                        "cobalt",
+                        self._cobalt_download,
+                        url,
+                        upload_limit,
+                        source,
+                        deadline_seconds=budget,
+                    )
+                    if file_path:
+                        route_name = "cobalt"
+
+            if not file_path:
+                budget = instagram_budget(INSTAGRAM_HOSTED_SECONDS)
+                if budget > 0.5:
+                    file_path = await attempt_route(
+                        "hosted",
+                        self._hosted_download,
+                        url,
+                        upload_limit,
+                        source,
+                        deadline=time.monotonic() + budget,
+                    )
+                    if file_path:
+                        route_name = "hosted"
+
+            if not file_path:
+                budget = instagram_budget(INSTAGRAM_YTDLP_SECONDS)
+                if budget > 0.5:
+                    file_path, ytdlp_error = await attempt_route(
+                        "ytdlp",
+                        self._ytdlp_download,
+                        url,
+                        upload_limit,
+                        source,
+                        budget=budget,
+                        returns_pair=True,
+                    )
+                    if file_path:
+                        route_name = "ytdlp"
+                        print(f"[InstaDL] yt-dlp downloaded {source} successfully")
+                    else:
+                        print(
+                            f"[InstaDL] yt-dlp returned no media for {source} "
+                            f"({ytdlp_error or 'no error'})"
+                        )
+        else:
+            # yt-dlp is the simplest route for YouTube and uses the saved owner
+            # cookies directly. Cobalt is a fallback only.
+            file_path, ytdlp_error = await attempt_route(
+                "ytdlp",
+                self._ytdlp_download,
+                url,
+                upload_limit,
+                source,
+                returns_pair=True,
             )
-
-        if not file_path and source != "youtube":
-            try:
-                file_path, ytdlp_error = await loop.run_in_executor(
-                    None, self._ytdlp_download, url, upload_limit, source,
+            if file_path:
+                route_name = "ytdlp"
+                print(f"[InstaDL] yt-dlp downloaded {source} successfully")
+            else:
+                print(
+                    f"[InstaDL] yt-dlp returned no media for {source} "
+                    f"({ytdlp_error or 'no error'})"
                 )
-            except Exception as error:
-                ytdlp_error = str(error)
-                print(f"[InstaDL] yt-dlp route failed: {type(error).__name__}")
+            if not file_path and not cobalt_disabled:
+                file_path = await attempt_route(
+                    "cobalt", self._cobalt_download, url, upload_limit, source
+                )
+                if file_path:
+                    route_name = "cobalt"
+            if not file_path:
+                file_path = await attempt_route(
+                    "hosted", self._hosted_download, url, upload_limit, source
+                )
+                if file_path:
+                    route_name = "hosted"
 
         if not file_path:
             cookie_status = "yes" if (
@@ -1536,11 +1607,22 @@ class InstaDownloader(commands.Cog):
                 f"cobalt_disabled={cobalt_disabled}; cookies={cookie_status}; "
                 f"upload_limit={upload_limit}"
             )
+            download_info.update({
+                "status": "failed",
+                "route": route_name or None,
+                "seconds": round(time.monotonic() - started, 2),
+                "cobalt_disabled": cobalt_disabled,
+                "cookie_present": bool(instagram_cookies) if source == "instagram" else bool(cookie_status == "yes"),
+                "upload_limit": upload_limit,
+                "ytdlp_error": (ytdlp_error or "")[:300] or None,
+                "cobalt_error": (self._last_cobalt_error or "")[:300] or None,
+            })
             print(
                 f"[InstaDL] all download routes failed for {url} "
                 f"(yt-dlp: {ytdlp_error or 'no error'}, "
                 f"cobalt: {self._last_cobalt_error or 'not tried'}, "
-                f"container: {container_memory_mb() or 0:.0f} MB)"
+                f"container: {container_memory_mb() or 0:.0f} MB, "
+                f"routes: {routes})"
             )
             await self._send_download_failure(message, source, ytdlp_error)
             return
@@ -1550,6 +1632,11 @@ class InstaDownloader(commands.Cog):
                 os.remove(file_path)
             except OSError:
                 pass
+            download_info.update({
+                "status": "invalid_media",
+                "route": route_name,
+                "seconds": round(time.monotonic() - started, 2),
+            })
             print(f"[InstaDL] rejected invalid media returned for {url}")
             await self._send_status(
                 message.channel,
@@ -1558,14 +1645,28 @@ class InstaDownloader(commands.Cog):
             )
             return
 
+        compress_seconds = 0.0
+        upload_seconds = 0.0
+        compressed = False
         try:
             size = os.path.getsize(file_path)
+            source_bytes = size
             if size > upload_limit:
                 self._status_label = "Compressing"
-                compressed = await loop.run_in_executor(
+                compress_started = time.monotonic()
+                compressed_path = await loop.run_in_executor(
                     None, compress_to_budget, file_path, upload_limit,
                 )
-                if not compressed:
+                compress_seconds += time.monotonic() - compress_started
+                if not compressed_path:
+                    download_info.update({
+                        "status": "too_large",
+                        "route": route_name,
+                        "source_bytes": source_bytes,
+                        "bytes": size,
+                        "compress_seconds": round(compress_seconds, 2),
+                        "seconds": round(time.monotonic() - started, 2),
+                    })
                     await self._send_status(
                         message.channel,
                         "That video is too large to upload here, even after "
@@ -1578,7 +1679,8 @@ class InstaDownloader(commands.Cog):
                     os.remove(file_path)
                 except OSError:
                     pass
-                file_path = compressed
+                file_path = compressed_path
+                compressed = True
                 size = os.path.getsize(file_path)
                 print(f"[InstaDL] compressed media to {size} bytes")
 
@@ -1587,9 +1689,23 @@ class InstaDownloader(commands.Cog):
                 ext = ".mp4"
 
             self._status_label = "Uploading"
+            upload_started = time.monotonic()
             try:
                 await self._send_media(message, file_path, source, ext)
+                upload_seconds += time.monotonic() - upload_started
+                download_info.update({
+                    "status": "ok",
+                    "route": route_name,
+                    "source_bytes": source_bytes,
+                    "bytes": size,
+                    "compressed": compressed,
+                    "compress_seconds": round(compress_seconds, 2),
+                    "upload_seconds": round(upload_seconds, 2),
+                    "seconds": round(time.monotonic() - started, 2),
+                })
+                return True
             except discord.HTTPException as error:
+                upload_seconds += time.monotonic() - upload_started
                 print(f"[InstaDL] Discord upload failed: {error}")
                 lowered = str(error).lower()
                 too_large = (
@@ -1605,29 +1721,67 @@ class InstaDownloader(commands.Cog):
                     except OSError:
                         retry_limit = upload_limit
                     self._status_label = "Compressing"
-                    compressed = await loop.run_in_executor(
+                    compress_started = time.monotonic()
+                    compressed_path = await loop.run_in_executor(
                         None, compress_to_budget, file_path, retry_limit,
                     )
-                    if compressed:
+                    compress_seconds += time.monotonic() - compress_started
+                    if compressed_path:
                         try:
                             os.remove(file_path)
                         except OSError:
                             pass
-                        file_path = compressed
+                        file_path = compressed_path
+                        compressed = True
+                        try:
+                            size = os.path.getsize(file_path)
+                        except OSError:
+                            size = 0
                         self._status_label = "Uploading"
+                        upload_started = time.monotonic()
                         try:
                             await self._send_media(message, file_path, source, ext)
+                            upload_seconds += time.monotonic() - upload_started
+                            download_info.update({
+                                "status": "ok",
+                                "route": route_name,
+                                "source_bytes": source_bytes,
+                                "bytes": size,
+                                "compressed": True,
+                                "compress_seconds": round(compress_seconds, 2),
+                                "upload_seconds": round(upload_seconds, 2),
+                                "seconds": round(time.monotonic() - started, 2),
+                            })
                             return True
                         except discord.HTTPException as retry_error:
+                            upload_seconds += time.monotonic() - upload_started
                             print(f"[InstaDL] compressed upload failed: {retry_error}")
+                download_info.update({
+                    "status": "upload_failed",
+                    "route": route_name,
+                    "source_bytes": source_bytes,
+                    "bytes": size,
+                    "compressed": compressed,
+                    "compress_seconds": round(compress_seconds, 2),
+                    "upload_seconds": round(upload_seconds, 2),
+                    "upload_error": type(error).__name__,
+                    "seconds": round(time.monotonic() - started, 2),
+                })
                 await self._send_status(
                     message.channel,
                     "Discord rejected the upload. Try again shortly.",
                     reference=message,
                 )
                 return
-            return True
         finally:
+            if download_info.get("status") == "running":
+                download_info.update({
+                    "status": "incomplete",
+                    "route": route_name,
+                    "compress_seconds": round(compress_seconds, 2),
+                    "upload_seconds": round(upload_seconds, 2),
+                    "seconds": round(time.monotonic() - started, 2),
+                })
             if file_path and os.path.exists(file_path):
                 try:
                     os.remove(file_path)

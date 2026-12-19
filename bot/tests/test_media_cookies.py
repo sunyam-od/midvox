@@ -9,6 +9,7 @@ from media_cookies import (
     _write_cookie_file,
     cookie_file_from_value,
     instagram_cookie_header,
+    instagram_cookie_status,
     youtube_cookie_file,
     youtube_cookie_source,
     youtube_cookie_status,
@@ -107,6 +108,25 @@ class CookieConversionTests(unittest.TestCase):
                     instagram_cookie_header(),
                     "sessionid=dashboard; csrftoken=csrf",
                 )
+
+    def test_instagram_cookie_status_reports_saved_dashboard_session(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = os.path.join(folder, "cookies.json")
+            with open(store, "w", encoding="utf-8") as output:
+                json.dump({
+                    "instagram": ["sessionid=dashboard; csrftoken=csrf"],
+                }, output)
+            with patch.dict(os.environ, {"COOKIE_PATH": store}, clear=True):
+                status = instagram_cookie_status()
+        self.assertEqual(status, {
+            "source": "saved", "present": True, "cookies": 2,
+        })
+
+    def test_instagram_cookie_status_is_empty_without_session(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(instagram_cookie_status(), {
+                "source": "", "present": False, "cookies": 0,
+            })
 
     def test_dashboard_youtube_session_wins_over_stale_env(self):
         with tempfile.TemporaryDirectory() as folder:

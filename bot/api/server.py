@@ -17,7 +17,7 @@ from utils.config import *
 from api.routes import bot, guilds, admin, billing
 from api.dependencies import verify_api_key, limiter, get_bot
 from api.db_manager import db_manager
-from media_cookies import youtube_cookie_status
+from media_cookies import instagram_cookie_status, youtube_cookie_status
 
 # Configure logging
 logger = logging.getLogger("api_request_logs")
@@ -280,6 +280,7 @@ def create_app() -> FastAPI:
                 os.getenv("MIDVOX_CONTAINER_MEMORY_MB") or ""
             ).strip(),
             "youtube_cookies": youtube_cookie_status(),
+            "instagram_cookies": instagram_cookie_status(),
             "cobalt_disabled": (os.getenv("COBALT_DISABLED") or "0").strip(),
             "cobalt_local": bool((os.getenv("COBALT_API_URL") or "").strip()),
             **_warp_proxy_info(),
@@ -329,6 +330,9 @@ def create_app() -> FastAPI:
                     getattr(getattr(bot, "intents", None), "message_content", False)
                 ),
                 "media_cog_loaded": bot.get_cog("InstaDownloader") is not None,
+                "last_media_download": getattr(
+                    bot.get_cog("InstaDownloader"), "_last_download_info", {}
+                ),
             },
         }
 

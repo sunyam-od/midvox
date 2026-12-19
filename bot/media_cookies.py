@@ -306,6 +306,18 @@ def instagram_cookie_header():
     return "; ".join(pairs)
 
 
+def instagram_cookie_status():
+    """Describe whether a saved Instagram session exists, without secrets."""
+    content, source = _instagram_cookie_content()
+    if not content:
+        return {"source": "", "present": False, "cookies": 0}
+    return {
+        "source": source,
+        "present": True,
+        "cookies": len(_cookie_names(content)),
+    }
+
+
 def instagram_cookie_file():
     content, _source = _instagram_cookie_content()
     return _write_cookie_file("midvox-instagram", content)

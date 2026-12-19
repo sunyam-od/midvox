@@ -11,7 +11,7 @@ source = Path(__file__).resolve().parents[1] / "cogs/commands/insta_downloader.p
 tree = ast.parse(source.read_text(encoding="utf-8"))
 cog = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "InstaDownloader")
 wrapper = next(node for node in cog.body if getattr(node, "name", "") == "_download_and_send")
-namespace = {"asyncio": asyncio, "time": time}
+namespace = {"asyncio": asyncio, "time": time, "DOWNLOAD_LOCK_SECONDS": 300}
 exec(compile(ast.Module(body=[wrapper], type_ignores=[]), str(source), "exec"), namespace)
 
 

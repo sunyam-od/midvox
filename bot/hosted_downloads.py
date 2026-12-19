@@ -37,8 +37,9 @@ class HostedDownloads:
             print("[InstaDL] invalid COBALT_HOSTED_PROVIDERS configuration")
             return []
 
-    def download(self, url, limit, source="youtube"):
-        deadline = time.monotonic() + 90
+    def download(self, url, limit, source="youtube", deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + 90
         smallest_oversized = None
         for index, endpoint, key in self.providers():
             if self.cooldowns.get(endpoint, 0) > time.monotonic():
@@ -66,7 +67,8 @@ class HostedDownloads:
                     request = urllib.request.Request(
                         endpoint, data=json.dumps(payload).encode(), headers=headers
                     )
-                    with urllib.request.urlopen(request, timeout=15) as response:
+                    request_timeout = max(1.0, min(15.0, deadline - time.monotonic()))
+                    with urllib.request.urlopen(request, timeout=request_timeout) as response:
                         data = json.loads(response.read(256 * 1024))
                     status = data.get("status") if isinstance(data, dict) else None
                     media_url = data.get("url") if isinstance(data, dict) else None
@@ -181,9 +183,10 @@ class HostedDownloads:
         if headers:
             request_headers.update(headers)
         try:
+            remaining = max(1.0, deadline - time.monotonic())
             with urllib.request.urlopen(
                 urllib.request.Request(url, method="HEAD", headers=request_headers),
-                timeout=10,
+                timeout=min(10.0, remaining),
             ) as response:
                 # Estimated-Content-Length is advisory and can overestimate.
                 length = response.headers.get("Content-Length", "")
@@ -194,8 +197,10 @@ class HostedDownloads:
         path = None
         keep = False
         try:
+            remaining = max(1.0, deadline - time.monotonic())
             with urllib.request.urlopen(
-                urllib.request.Request(url, headers=request_headers), timeout=30
+                urllib.request.Request(url, headers=request_headers),
+                timeout=min(30.0, remaining),
             ) as response:
                 with tempfile.NamedTemporaryFile(prefix="midvox_hosted_", suffix=".mp4", delete=False) as output:
                     path = output.name

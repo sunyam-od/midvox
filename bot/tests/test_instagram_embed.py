@@ -44,6 +44,16 @@ class InstagramEmbedTests(unittest.TestCase):
              patch("instagram_embed.video_url_from_html", return_value="https://scontent.cdninstagram.com/x.mp4"):
             self.assertIsNone(download("abc", 100000))
 
+    def test_expired_deadline_skips_requests(self):
+        import time
+        from instagram_embed import download
+
+        with patch("instagram_embed.urllib.request.urlopen") as fetch:
+            self.assertIsNone(download(
+                "abc", 100000, deadline=time.monotonic() - 1,
+            ))
+        fetch.assert_not_called()
+
     def test_download_refuses_a_foreign_media_host(self):
         from instagram_embed import download
 

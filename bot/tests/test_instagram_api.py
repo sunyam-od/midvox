@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -111,6 +112,30 @@ class InstagramApiTests(unittest.TestCase):
 
         self.assertEqual(result, "/tmp/reel.mp4")
         self.assertEqual(media.call_args.args[0], "https://cdn.example/low.mp4")
+
+    def test_api_payloads_stop_at_the_deadline(self):
+        calls = []
+        with patch.object(
+            instagram_api, "_json", side_effect=lambda *a, **k: calls.append(1)
+        ):
+            payloads = instagram_api.api_payloads(
+                "DcUAiUBzAw0", "sessionid=session", deadline=time.monotonic() - 1,
+            )
+        self.assertEqual(payloads, [])
+        self.assertEqual(calls, [])
+
+    def test_download_skips_media_once_deadline_passed(self):
+        payload = {"items": [{"video_versions": [
+            {"url": "https://cdn.example/reel.mp4", "width": 720, "height": 1280},
+        ]}]}
+        with patch.object(instagram_api, "api_payloads", return_value=[payload]), \
+             patch.object(instagram_api, "_probe_sizes"), \
+             patch.object(instagram_api, "_download_media") as media:
+            result = instagram_api.download(
+                "DcUAiUBzAw0", 9_500_000, deadline=time.monotonic() - 1,
+            )
+        self.assertIsNone(result)
+        media.assert_not_called()
 
     def test_refuses_media_from_foreign_hosts(self):
         with patch.object(instagram_api.urllib.request, "urlopen") as fetch:

@@ -61,6 +61,17 @@ class HostedDownloadTests(unittest.TestCase):
             self.assertEqual(downloader.download("https://youtu.be/example", 100), "video.mp4")
         self.assertGreater(downloader.cooldowns["https://first.example"], time.monotonic())
 
+    def test_expired_deadline_skips_provider_requests(self):
+        downloader = HostedDownloads()
+        providers = [(0, "https://provider.example", "")]
+        with patch.object(downloader, "providers", return_value=providers), \
+             patch("hosted_downloads.urllib.request.urlopen") as fetch:
+            self.assertIsNone(downloader.download(
+                "https://www.instagram.com/reel/abc/", 100,
+                "instagram", deadline=time.monotonic() - 1,
+            ))
+        fetch.assert_not_called()
+
     def test_bad_configuration_is_disabled(self):
         with patch.dict(os.environ, {"COBALT_HOSTED_PROVIDERS": '[{"url":"http://example.com"}]'}):
             self.assertEqual(HostedDownloads().providers(), [])

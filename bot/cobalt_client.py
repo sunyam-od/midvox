@@ -108,6 +108,7 @@ class CobaltClient:
             if time.monotonic() >= deadline:
                 break
             rate_limited = False
+            abort_qualities = False
             for client in (clients if source == "youtube" else (None,)):
                 if time.monotonic() >= deadline:
                     break
@@ -126,6 +127,12 @@ class CobaltClient:
                         # deadline on guaranteed failures.
                         rate_limited = True
                         time.sleep(min(5, max(1, deadline - time.monotonic())))
+                        break
+                    if source == "instagram":
+                        # Instagram extraction errors are not quality-specific;
+                        # cycling the same request through every quality only
+                        # delays the embed/yt-dlp fallbacks.
+                        abort_qualities = True
                         break
                     continue
 
@@ -150,6 +157,9 @@ class CobaltClient:
                         print(f"{self.log} cobalt {quality} is {size} bytes; keeping it for compression")
                         smallest_oversized = self._smaller_source(smallest_oversized, path)
                         continue
+                    if source == "instagram":
+                        abort_qualities = True
+                        break
 
                 if status == "picker":
                     for item in data.get("picker") or []:
@@ -176,7 +186,7 @@ class CobaltClient:
                     continue
 
                 print(f"{self.log} cobalt {quality} {client or source} returned {status or 'empty'}")
-            if rate_limited:
+            if rate_limited or abort_qualities:
                 break
 
         if smallest_oversized:
