@@ -2004,6 +2004,41 @@ async def patch_guild_antispamplus(guild_id: int, data: AntiSpamPlusUpdate, bot:
     return result
 
 
+@router.get("/{guild_id}/antispamplus/diagnostics", summary="Get AntiSpamPlus deletion diagnostics")
+async def get_guild_antispamplus_diagnostics(guild_id: int, bot: "midvox" = Depends(get_bot)):
+    cog = bot.get_cog("AntiSpamPlus")
+    if not cog:
+        raise HTTPException(status_code=503, detail="AntiSpamPlus service unavailable")
+    config = await cog.get_config(guild_id)
+    permissions = {}
+    guild = bot.get_guild(guild_id)
+    if guild and guild.me:
+        no_view = []
+        no_manage = []
+        channels = list(guild.text_channels)
+        channels.extend(guild.threads or [])
+        for channel in channels:
+            perms = channel.permissions_for(guild.me)
+            entry = {"id": str(channel.id), "name": getattr(channel, "name", str(channel.id))}
+            if not perms.view_channel:
+                no_view.append(entry)
+            elif not perms.manage_messages:
+                no_manage.append(entry)
+        permissions = {
+            "missing_view_channel": no_view[:100],
+            "missing_manage_messages": no_manage[:100],
+            "checked_channels": len(channels),
+        }
+    return {
+        "guild_id": guild_id,
+        "delete_messages": config.get("delete_messages"),
+        "target_users": config.get("target_users", []),
+        "excluded_channels": config.get("excluded_channels", []),
+        "permissions": permissions,
+        "diagnostics": cog.diagnostics(guild_id=guild_id, limit=100),
+    }
+
+
 @router.get("/{guild_id}/instadl", response_model=InstaDLConfig, summary="Get Insta Downloader config", description="Retrieves the Instagram auto-download channels and settings for a guild.")
 async def get_guild_instadl(guild_id: int, bot: "midvox" = Depends(get_bot)):
     cog = bot.get_cog("InstaDownloader")

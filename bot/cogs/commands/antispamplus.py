@@ -85,8 +85,58 @@ class AntiSpamPlus(commands.Cog):
         self.cooldown = {}
         self.config_cache = {}
         self._warned_channels = set()
+        self.deletion_counts = defaultdict(int)
+        self.recent_events = deque(maxlen=100)
+        self.message_stats = defaultdict(lambda: {"seen": 0, "bot": 0, "targeted": 0})
         bot.loop.create_task(self._seed_blocked_commands())
         bot.loop.create_task(self._mongo_watch())
+
+    def _invalidate_config_cache(self, guild_id):
+        self.config_cache.pop(guild_id, None)
+        try:
+            self.config_cache.pop(int(guild_id), None)
+        except (TypeError, ValueError):
+            pass
+        self.config_cache.pop(str(guild_id), None)
+
+    def _record_event(self, guild_id, channel_id, outcome, **extra):
+        event = {
+            "at": round(time.time(), 3),
+            "guild_id": str(guild_id),
+            "channel_id": str(channel_id),
+            "outcome": str(outcome),
+            **extra,
+        }
+        self.deletion_counts[event["outcome"]] += 1
+        self.recent_events.append(event)
+        return event
+
+    def diagnostics(self, guild_id=None, limit=50):
+        """Credential-free view of what the deletion listener actually did."""
+        guild_id = None if guild_id is None else str(guild_id)
+        events = [
+            event for event in self.recent_events
+            if guild_id is None or event["guild_id"] == guild_id
+        ]
+        counts = {}
+        for event in events:
+            counts[event["outcome"]] = counts.get(event["outcome"], 0) + 1
+        if guild_id is None:
+            counts = dict(self.deletion_counts)
+            stats = {str(key): dict(value) for key, value in self.message_stats.items()}
+        else:
+            key = int(guild_id) if str(guild_id).isdigit() else guild_id
+            stats = {guild_id: dict(self.message_stats.get(key, {}))}
+            stats = {k: v for k, v in stats.items() if v}
+        return {
+            "counts": counts,
+            "events": events[-max(1, int(limit)):],
+            "warned_channels": sorted(
+                f"{guild}:{channel}" for guild, channel in self._warned_channels
+            ),
+            "cache_entries": len(self.config_cache),
+            "message_stats": stats,
+        }
 
     @property
     def mongo(self):
@@ -219,6 +269,7 @@ class AntiSpamPlus(commands.Cog):
         return default
 
     async def _set_fields(self, guild_id, data):
+        self._invalidate_config_cache(guild_id)
         set_on_insert = self._default_doc(guild_id)
         update = {"$set": {}, "$setOnInsert": set_on_insert}
         for k in CONFIG_DEFAULTS:
@@ -232,9 +283,11 @@ class AntiSpamPlus(commands.Cog):
             await self.mongo.antispamplus_config.update_one(
                 {"_id": str(guild_id)}, update, upsert=True
             )
+            self._invalidate_config_cache(guild_id)
 
     async def _push_array(self, guild_id, field, value):
         print(f"[AntiSpamPlus _push_array] guild={guild_id} field={field} value={value} (type={type(value).__name__})")
+        self._invalidate_config_cache(guild_id)
         set_on_insert = self._default_doc(guild_id)
         # Mongo rejects a path used in both $addToSet and $setOnInsert
         set_on_insert.pop(field, None)
@@ -246,13 +299,16 @@ class AntiSpamPlus(commands.Cog):
             },
             upsert=True,
         )
+        self._invalidate_config_cache(guild_id)
         after = await self.mongo.antispamplus_config.find_one({"_id": str(guild_id)})
         print(f"[AntiSpamPlus _push_array] guild={guild_id} after {field}={after.get(field, 'MISSING')}")
 
     async def _pull_array(self, guild_id, field, value):
+        self._invalidate_config_cache(guild_id)
         await self.mongo.antispamplus_config.update_one(
             {"_id": str(guild_id)}, {"$pull": {field: value}}
         )
+        self._invalidate_config_cache(guild_id)
 
     # ── SQLite helpers (fallback) ────────────────────────────────────────
 
@@ -553,6 +609,7 @@ class AntiSpamPlus(commands.Cog):
 
     async def _mirror_into(self, table, columns, values):
         """Write one row into the SQLite mirror (best-effort, never throws)."""
+        self._invalidate_config_cache(values[0])
         try:
             async with self._sqlite_conn() as db:
                 await self._ensure_sqlite_tables(db)
@@ -566,6 +623,7 @@ class AntiSpamPlus(commands.Cog):
 
     async def _mirror_out(self, table, column, *values):
         """Delete a row from the SQLite mirror (best-effort, never throws)."""
+        self._invalidate_config_cache(values[0])
         try:
             async with self._sqlite_conn() as db:
                 await self._ensure_sqlite_tables(db)
@@ -672,32 +730,32 @@ class AntiSpamPlus(commands.Cog):
         for attempt in range(1, attempts + 1):
             try:
                 await message.delete()
-                return True
+                return True, "deleted", ""
             except discord.NotFound:
-                return True
+                return True, "not_found", ""
             except discord.Forbidden as error:
+                detail = f"Forbidden ({getattr(error, 'status', '?')})"
                 print(
-                    f"[AntiSpamPlus] cannot delete {message.id}: "
-                    f"Forbidden ({getattr(error, 'status', '?')})",
+                    f"[AntiSpamPlus] cannot delete {message.id}: {detail}",
                     flush=True,
                 )
-                return False
+                return False, "forbidden", detail
             except discord.HTTPException as error:
                 status = getattr(error, "status", None)
                 if status != 429:
+                    detail = str(status or type(error).__name__)
                     print(
-                        f"[AntiSpamPlus] delete failed for {message.id}: "
-                        f"{status or type(error).__name__}",
+                        f"[AntiSpamPlus] delete failed for {message.id}: {detail}",
                         flush=True,
                     )
-                    return False
+                    return False, "http_error", detail
                 if attempt == attempts:
+                    detail = f"still rate limited after {attempts} attempts"
                     print(
-                        f"[AntiSpamPlus] gave up deleting {message.id} after "
-                        f"{attempts} rate-limited attempts",
+                        f"[AntiSpamPlus] gave up deleting {message.id}: {detail}",
                         flush=True,
                     )
-                    return False
+                    return False, "rate_limited", detail
                 wait = _retry_after(error, 5.0)
                 print(
                     f"[AntiSpamPlus] rate limited deleting {message.id}; "
@@ -705,7 +763,7 @@ class AntiSpamPlus(commands.Cog):
                     flush=True,
                 )
                 await asyncio.sleep(wait)
-        return False
+        return False, "failed", ""
 
     @commands.Cog.listener()
     async def on_message(self, message):
@@ -714,39 +772,65 @@ class AntiSpamPlus(commands.Cog):
                 return
 
             config = await self.get_runtime_config(message.guild.id)
+            author_id = str(message.author.id)
+            is_bot = bool(getattr(message.author, "bot", False))
+            stats = self.message_stats[message.guild.id]
+            stats["seen"] += 1
+            if is_bot:
+                stats["bot"] += 1
+            if author_id not in config["target_users"]:
+                return
+            stats["targeted"] += 1
             if not config["delete_messages"]:
                 return
 
+            # Targeted messages in an excluded channel are intentionally kept,
+            # but still show up in diagnostics so an owner testing there can
+            # see why nothing was deleted.
             if str(message.channel.id) in config["excluded_channels"]:
+                self._record_event(
+                    message.guild.id, message.channel.id,
+                    "skipped_excluded",
+                    author_id=author_id,
+                    author_is_bot=is_bot,
+                    message_id=str(message.id),
+                )
                 return
 
-            # Only delete messages from users the owner explicitly targeted. The
-            # bot's own messages are eligible too: this lets the owner clean up
-            # specific bot posts instead of being silently skipped.
-            if str(message.author.id) not in config["target_users"]:
-                return
+            print(f"[AntiSpamPlus] Deleting msg from {author_id} in {message.guild.id} (tu={config['target_users']})")
+            delay = max(0.0, float(config.get("delete_delay", 8) or 0))
+            if delay:
+                await asyncio.sleep(delay)
 
-            print(f"[AntiSpamPlus] Deleting msg from {message.author.id} in {message.guild.id} (tu={config['target_users']})")
-            await asyncio.sleep(config["delete_delay"])
-
-            # Deleting another member's message needs Manage Messages; deleting
-            # one of the bot's own messages never does. Say so once per
-            # channel instead of silently skipping every future message.
-            if message.author.id != self.bot.user.id:
-                perms = message.channel.permissions_for(message.guild.me)
-                if not perms.manage_messages:
-                    warned = (message.guild.id, message.channel.id)
-                    if warned not in self._warned_channels:
-                        self._warned_channels.add(warned)
-                        print(
-                            f"[AntiSpamPlus] cannot delete messages in "
-                            f"#{getattr(message.channel, 'name', message.channel.id)}: "
-                            "the bot is missing Manage Messages",
-                            flush=True,
-                        )
-                    return
-
-            await self._delete_with_retry(message)
+            # Always attempt the delete. A local permission pre-check can use
+            # stale state (threads/categories) and silently skip; letting
+            # Discord decide gives an explicit Forbidden that is recorded.
+            _deleted, outcome, detail = await self._delete_with_retry(message)
+            event = {
+                "author_id": author_id,
+                "author_is_bot": is_bot,
+                "message_id": str(message.id),
+            }
+            if detail:
+                event["detail"] = detail
+            if outcome == "forbidden":
+                try:
+                    perms = message.channel.permissions_for(message.guild.me)
+                    event["manage_messages"] = bool(perms.manage_messages)
+                except Exception:
+                    pass
+                warned = (message.guild.id, message.channel.id)
+                if warned not in self._warned_channels:
+                    self._warned_channels.add(warned)
+                    print(
+                        f"[AntiSpamPlus] cannot delete messages in "
+                        f"#{getattr(message.channel, 'name', message.channel.id)}: "
+                        "the bot is missing Manage Messages",
+                        flush=True,
+                    )
+            self._record_event(
+                message.guild.id, message.channel.id, outcome, **event
+            )
 
         except Exception as e:
             print(f"AntiSpamPlus on_message error: {e}")

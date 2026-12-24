@@ -2,6 +2,9 @@ import ast
 import asyncio
 import base64
 import json
+import os
+import shutil
+import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -62,6 +65,72 @@ browser_namespace = {"asyncio": asyncio, "time": __import__("time"), "json": jso
                      "BROWSER_LOG_DIR": Path(__import__("tempfile").gettempdir()) / "midvox-test-login"}
 classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
 exec(compile(ast.Module(body=classes, type_ignores=[]), str(source), "exec"), browser_namespace)
+
+
+class LoginBrowserLaunchConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.namespace = {
+            "os": os, "shutil": shutil, "time": __import__("time"),
+            "Path": Path,
+        }
+        nodes = [
+            _function("login_chrome_candidates"),
+            _function("_env_flag"),
+            _function("warp_proxy_url"),
+        ]
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"),
+             self.namespace)
+
+    def test_symlinked_chrome_binaries_are_deduplicated_before_chromium(self):
+        paths = {
+            "google-chrome-stable": "/usr/bin/google-chrome-stable",
+            "google-chrome": "/usr/bin/google-chrome",
+            "chromium": "/usr/bin/chromium",
+        }
+        realpaths = {
+            "/usr/bin/google-chrome-stable": "/opt/google/chrome/google-chrome",
+            "/usr/bin/google-chrome": "/opt/google/chrome/google-chrome",
+            "/usr/bin/chromium": "/usr/bin/chromium",
+        }
+        fake_os = type("Os", (), {
+            "getenv": staticmethod(lambda name, default=None: ""),
+            "path": type("OsPath", (), {
+                "realpath": staticmethod(
+                    lambda path: realpaths.get(path, path)
+                ),
+            })(),
+        })()
+        with patch.dict(self.namespace, {
+            "shutil": type("Shutil", (), {"which": staticmethod(paths.get)})(),
+            "os": fake_os,
+        }):
+            self.assertEqual(
+                self.namespace["login_chrome_candidates"](),
+                ["/usr/bin/google-chrome-stable", "/usr/bin/chromium"],
+            )
+
+    def test_login_browser_is_direct_unless_warp_is_opted_in(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LOGIN_USE_WARP", None)
+            os.environ.pop("LOGIN_DIRECT", None)
+            self.assertEqual(self.namespace["warp_proxy_url"](), "")
+
+    def test_login_browser_opt_in_warp_reads_fresh_proxy_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proxy_file = Path(directory) / "proxy.txt"
+            proxy_file.write_text("http://127.0.0.1:33211", encoding="utf-8")
+            with patch.dict(self.namespace, {"Path": lambda *_: proxy_file}), \
+                    patch.dict(os.environ, {
+                        "LOGIN_USE_WARP": "1", "LOGIN_DIRECT": "0",
+                    }, clear=False):
+                self.assertEqual(
+                    self.namespace["warp_proxy_url"](), "http://127.0.0.1:33211"
+                )
+            with patch.dict(self.namespace, {"Path": lambda *_: proxy_file}), \
+                    patch.dict(os.environ, {
+                        "LOGIN_USE_WARP": "1", "LOGIN_DIRECT": "1",
+                    }, clear=False):
+                self.assertEqual(self.namespace["warp_proxy_url"](), "")
 
 
 class BrowserHealthTests(unittest.IsolatedAsyncioTestCase):

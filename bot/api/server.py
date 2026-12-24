@@ -75,6 +75,15 @@ def _login_browser_status():
         return {}
 
 
+def _antispamplus_diagnostics(bot):
+    """Expose recent AntiSpam+ deletion outcomes without message content."""
+    try:
+        cog = bot.get_cog("AntiSpamPlus")
+        return cog.diagnostics(limit=20) if cog else {}
+    except Exception:
+        return {}
+
+
 def _memory_info():
     """Report the bot's own RSS and the container's memory ceiling.
 
@@ -305,6 +314,7 @@ def create_app() -> FastAPI:
             "bump_worker_file": os.path.exists("/tmp/midvox-bump-worker.pid"),
             "discord_login_file": os.path.exists("/tmp/midvox-discord-login.json"),
             "login_browser": _login_browser_status(),
+            "antispamplus": _antispamplus_diagnostics(bot),
         }
         try:
             bot = get_bot()

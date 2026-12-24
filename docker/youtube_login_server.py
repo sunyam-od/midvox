@@ -34,20 +34,28 @@ def _env_flag(name):
 
 
 def login_chrome_candidates():
-    """Return browser binaries to try, real Chrome first.
+    """Return distinct browser binaries to try, real Chrome first.
 
     Instagram also accepts Debian's Chromium. On a rebuilt image a new Google
     Chrome release can hang before opening DevTools, so keep the system
-    Chromium as a fallback binary instead of failing every login.
+    Chromium as a fallback binary instead of failing every login. Symlinks
+    (google-chrome -> google-chrome-stable) are deduplicated so the fallback
+    really reaches a different browser.
     """
     override = (os.getenv("LOGIN_CHROME_BIN", "") or "").strip()
     if override:
         return [override]
     paths = []
+    seen = set()
     for name in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
         path = shutil.which(name)
-        if path and path not in paths:
-            paths.append(path)
+        if not path:
+            continue
+        real = os.path.realpath(path)
+        if real in seen:
+            continue
+        seen.add(real)
+        paths.append(path)
     return paths or ["chromium"]
 
 
@@ -171,8 +179,14 @@ def chrome_user_agent(binary=None):
 
 
 def warp_proxy_url():
-    """Return the supervised Cloudflare WARP HTTP proxy when it is live."""
-    if _env_flag("LOGIN_DIRECT"):
+    """Return the supervised WARP proxy only when explicitly opted in.
+
+    Passing --proxy-server to Chrome made every login launch hang before its
+    DevTools endpoint answered, so direct egress is the default. Set
+    LOGIN_USE_WARP=1 to route the login browser through WARP again. LOGIN_DIRECT
+    always forces direct.
+    """
+    if _env_flag("LOGIN_DIRECT") or not _env_flag("LOGIN_USE_WARP"):
         return ""
     path = Path("/tmp/midvox-warp-proxy.txt")
     proxy = ""
@@ -1283,7 +1297,7 @@ class LoginBrowser:
         self.log_handles.append(handle)
         return handle
 
-    def read_log_tail(self, name, limit=4):
+    def read_log_tail(self, name, limit=8):
         """Return a short, credential-free excerpt of a browser log."""
         try:
             with open(BROWSER_LOG_DIR / f"{self.kind}-{name}.log", "rb") as handle:
@@ -1326,7 +1340,7 @@ class LoginBrowser:
             )
         if excerpts:
             detail = f"{detail} {' '.join(excerpts)}"
-        return f"{detail[:700]} Check the [login] lines in the deployment log."
+        return f"{detail[:1200]} Check the [login] lines in the deployment log."
 
     def read_debug_port(self):
         try:
@@ -1454,13 +1468,13 @@ class LoginBrowser:
                 history.append({
                     "mode": mode, "binary": Path(binary).name,
                     "fresh_profile": fresh_profile, "seconds": elapsed,
-                    "timeout": round(timeout, 1), "error": str(exc)[:280],
+                    "timeout": round(timeout, 1), "error": str(exc)[:800],
                 })
                 record_browser_status(
                     self.kind, state="failed", headless=headless,
                     binary=Path(binary).name, fresh_profile=fresh_profile,
                     seconds=elapsed, timeout=round(timeout, 1),
-                    error=str(exc)[:280], attempts=history,
+                    error=str(exc)[:800], attempts=history,
                 )
                 await self.stop()
         # Never reuse the profile that just failed to start: a corrupt/cache
@@ -1490,16 +1504,18 @@ class LoginBrowser:
                 (self.profile_dir / name).unlink()
             except OSError:
                 pass
-        # Let Python pick the port instead of reading DevToolsActivePort, so a
-        # stale or missing file cannot hide a browser that is already listening.
-        self.debug_port = free_local_port()
+        # Let Chrome choose an ephemeral port and publish it in
+        # DevToolsActivePort. Picking the port ourselves raced with Chrome's
+        # own startup sockets; a lost bind leaves Chrome alive with no working
+        # DevTools endpoint.
+        self.debug_port = None
         if not self.headless:
             await self.start_display()
         args = [binary, "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
                 "--no-first-run", "--no-default-browser-check", "--password-store=basic",
                 "--mute-audio", "--remote-allow-origins=*",
                 "--remote-debugging-address=127.0.0.1",
-                f"--remote-debugging-port={self.debug_port}",
+                "--remote-debugging-port=0",
                 f"--user-data-dir={self.profile_dir}",
                 f"--window-size={VIEWPORT_WIDTH},{VIEWPORT_HEIGHT}",
                 "--disable-background-timer-throttling",
@@ -1548,19 +1564,31 @@ class LoginBrowser:
                 "AutofillServerCommunication",
             ])
         args.append("about:blank" if self.kind in ("youtube", "instagram") else self.url)
+        proxy = ""
         if self.kind in ("youtube", "instagram"):
             proxy = warp_proxy_url()
             if proxy:
                 args.insert(-1, f"--proxy-server={proxy}")
+            else:
+                args.insert(-1, "--no-proxy-server")
         chromium_log = self.open_browser_log("chromium")
         env = dict(os.environ)
+        # Chrome must not inherit a proxy from the sidecar environment when it
+        # is launching direct; --no-proxy-server alone is not enough for every
+        # network service path.
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                    "http_proxy", "https_proxy", "all_proxy",
+                    "GLOBAL_AGENT_HTTP_PROXY"):
+            env.pop(key, None)
+        env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+        env["no_proxy"] = "127.0.0.1,localhost,::1"
         if self.display_name:
             env["DISPLAY"] = self.display_name
         mode = "headless" if self.headless else "headful"
         print(
             f"[{self.kind}-login] launching {mode} {Path(binary).name} "
-            f"(fresh profile: {fresh_profile}, DevTools port {self.debug_port}, "
-            f"start timeout {timeout:.0f}s)",
+            f"(fresh profile: {fresh_profile}, proxy: "
+            f"{'on' if proxy else 'direct'}, start timeout {timeout:.0f}s)",
             flush=True,
         )
         try:
@@ -1582,13 +1610,13 @@ class LoginBrowser:
         deadline = time.monotonic() + timeout
         reason = "the DevTools endpoint did not answer"
         last_error = None
-        base = f"http://127.0.0.1:{self.debug_port}" if self.debug_port else None
+        base = None
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 reason = (
                     "the DevTools endpoint did not answer within "
-                    f"{timeout:.0f}s on port {self.debug_port}"
+                    f"{timeout:.0f}s on port {self.debug_port or 'auto'}"
                 )
                 if last_error:
                     reason += f" (last error: {last_error})"
@@ -1600,10 +1628,11 @@ class LoginBrowser:
                 reason = f"Chromium {self.exit_description(self.process)}"
                 break
             if not base:
-                self.debug_port = self.read_debug_port()
-                base = f"http://127.0.0.1:{self.debug_port}" if self.debug_port else None
-                if not base:
-                    await asyncio.sleep(0.25)
+                self.debug_port = self.debug_port or self.read_debug_port()
+                if self.debug_port:
+                    base = f"http://127.0.0.1:{self.debug_port}"
+                else:
+                    await asyncio.sleep(0.2)
                     continue
             try:
                 async with asyncio.timeout(remaining):
