@@ -314,7 +314,6 @@ def create_app() -> FastAPI:
             "bump_worker_file": os.path.exists("/tmp/midvox-bump-worker.pid"),
             "discord_login_file": os.path.exists("/tmp/midvox-discord-login.json"),
             "login_browser": _login_browser_status(),
-            "antispamplus": _antispamplus_diagnostics(bot),
         }
         try:
             bot = get_bot()
@@ -354,6 +353,7 @@ def create_app() -> FastAPI:
                 "last_media_download": getattr(
                     bot.get_cog("InstaDownloader"), "_last_download_info", {}
                 ),
+                "antispamplus": _antispamplus_diagnostics(bot),
             },
         }
 
