@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -136,6 +137,20 @@ class InstagramApiTests(unittest.TestCase):
             )
         self.assertIsNone(result)
         media.assert_not_called()
+
+    def test_api_uses_live_warp_proxy_when_available(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "warp-proxy.txt")
+            with open(path, "w", encoding="utf-8") as output:
+                output.write("http://127.0.0.1:33211")
+            with patch.dict(os.environ, {}, clear=True), \
+                 patch.object(instagram_api, "_WARP_PROXY_FILE", path):
+                self.assertEqual(
+                    instagram_api._proxy_url(), "http://127.0.0.1:33211"
+                )
+                stale = time.time() - 1000
+                os.utime(path, (stale, stale))
+                self.assertEqual(instagram_api._proxy_url(), "")
 
     def test_refuses_media_from_foreign_hosts(self):
         with patch.object(instagram_api.urllib.request, "urlopen") as fetch:

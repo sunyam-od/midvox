@@ -43,6 +43,7 @@ _NO_COOKIE_HINT = (
 # but it must never delay the download on a slow CDN.
 PROBE_TIMEOUT = 2.5
 MAX_PROBES = 4
+_WARP_PROXY_FILE = "/tmp/midvox-warp-proxy.txt"
 
 
 def shortcode_to_media_id(shortcode):
@@ -105,10 +106,43 @@ def _mobile_headers(cookie_header):
     return headers
 
 
+def _proxy_url():
+    """Use the supervised WARP proxy for Instagram when it is healthy.
+
+    Instagram rate-limits and challenges direct datacenter IPs, so the same
+    egress that serves YouTube and Cobalt is tried first for API calls too.
+    """
+    if (os.getenv("YTDLP_DISABLE_WARP") or "").strip().lower() in (
+        "1", "true", "yes", "on"
+    ):
+        return ""
+    path = _WARP_PROXY_FILE
+    proxy = ""
+    try:
+        if time.time() - os.stat(path).st_mtime <= 90:
+            with open(path, encoding="utf-8") as handle:
+                proxy = handle.read().strip()
+    except OSError:
+        pass
+    if not proxy and not os.path.exists(path):
+        proxy = (os.getenv("COBALT_PROXY_URL") or "").strip()
+    return proxy if proxy.startswith("http") else ""
+
+
+def _open(request, timeout):
+    proxy = _proxy_url()
+    if proxy:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+        )
+        return opener.open(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
 def _json(url, headers, timeout=8):
     request = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open(request, timeout) as response:
             body = response.read(2 * 1024 * 1024)
             content_type = response.headers.get("Content-Type", "")
     except urllib.error.HTTPError as error:
@@ -192,7 +226,7 @@ def _probe_size(url, cookie_header, timeout=PROBE_TIMEOUT):
         headers["Cookie"] = cookie_header
     try:
         request = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open(request, timeout=timeout) as response:
             content_range = response.headers.get("Content-Range", "")
             if "/" in content_range:
                 total = content_range.rsplit("/", 1)[-1].strip()
@@ -358,9 +392,7 @@ def _download_media(url, cookie_header, cap, timeout, *, deadline=None):
     keep = False
     try:
         request = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(
-            request, timeout=max(1.0, float(timeout))
-        ) as response:
+        with _open(request, timeout=max(1.0, float(timeout))) as response:
             length = response.headers.get("Content-Length", "")
             if length.isdigit() and int(length) > cap:
                 print("[InstaAPI] Reel is larger than the compression source cap")

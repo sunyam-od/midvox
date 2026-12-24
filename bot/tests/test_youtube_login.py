@@ -52,6 +52,13 @@ browser_namespace = {"asyncio": asyncio, "time": __import__("time"), "json": jso
                      "tempfile": __import__("tempfile"), "HEADLESS_LOGIN": False,
                      "COMMAND_TIMEOUT": 15.0, "CHROME_BIN": "chromium",
                      "LOW_MEMORY": False, "SCREENSHOT_QUALITY": 60,
+                     "BROWSER_START_TIMEOUT": 75.0, "BROWSER_START_BUDGET": 165.0,
+                     "login_chrome_candidates": lambda: [
+                         "/usr/bin/google-chrome-stable", "/usr/bin/chromium",
+                     ],
+                     "record_browser_status": lambda *args, **kwargs: None,
+                     "reap_orphan_browsers": lambda: None,
+                     "warp_proxy_url": lambda: "",
                      "BROWSER_LOG_DIR": Path(__import__("tempfile").gettempdir()) / "midvox-test-login"}
 classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
 exec(compile(ast.Module(body=classes, type_ignores=[]), str(source), "exec"), browser_namespace)
@@ -131,12 +138,52 @@ class BrowserHealthTests(unittest.IsolatedAsyncioTestCase):
             (Path(directory) / "youtube-xvfb.log").write_text(
                 "Server is already active for display 89\n", encoding="utf-8")
             (Path(directory) / "youtube-chromium.log").write_text(
+                "[188177:188177:ERROR:dbus/object_proxy.cc:572] Failed to call method\n"
                 "Failed to move to new namespace\nCookie: SID=secret\n", encoding="utf-8")
             detail = browser_namespace["LoginBrowser"]().failure_detail("Chromium exited with code 1")
         self.assertIn("Chromium exited with code 1", detail)
         self.assertIn("Server is already active", detail)
         self.assertIn("Failed to move to new namespace", detail)
         self.assertNotIn("SID=secret", detail)
+        self.assertNotIn("Failed to call method", detail)
+
+    async def test_start_retries_fresh_profile_then_chromium(self):
+        from unittest.mock import AsyncMock
+        browser = browser_namespace["LoginBrowser"]("instagram")
+        calls = []
+
+        async def fake_start(timeout=None, binary=None, fresh_profile=False):
+            calls.append((browser.headless, binary, fresh_profile))
+            if len(calls) < 3:
+                raise ValueError("DevTools endpoint did not answer")
+
+        browser._start_once = fake_start
+        browser.purge_profile = lambda: None
+        browser.stop = AsyncMock()
+        await browser.start()
+        self.assertEqual(calls, [
+            (False, "/usr/bin/google-chrome-stable", False),
+            (True, "/usr/bin/google-chrome-stable", True),
+            (True, "/usr/bin/chromium", True),
+        ])
+
+    async def test_start_failure_cleans_profile_and_restores_preferred_mode(self):
+        from unittest.mock import AsyncMock
+        browser = browser_namespace["LoginBrowser"]("instagram")
+        calls = []
+
+        async def fake_start(timeout=None, binary=None, fresh_profile=False):
+            calls.append(binary)
+            raise ValueError("DevTools endpoint did not answer")
+
+        browser._start_once = fake_start
+        browser.purge_profile = lambda: calls.append("purged")
+        browser.stop = AsyncMock()
+        with self.assertRaisesRegex(ValueError, "DevTools endpoint"):
+            await browser.start()
+        self.assertEqual(calls[-1], "purged")
+        self.assertFalse(browser.headless)
+        self.assertEqual(browser.binary, browser_namespace["CHROME_BIN"])
 
 
 class YouTubeLoginTests(unittest.TestCase):

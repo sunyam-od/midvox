@@ -65,6 +65,16 @@ def _runtime_info():
     return _RUNTIME_INFO
 
 
+def _login_browser_status():
+    """Expose the login sidecar's last credential-free start attempts."""
+    try:
+        with open("/tmp/midvox-login/last-start.json", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def _memory_info():
     """Report the bot's own RSS and the container's memory ceiling.
 
@@ -294,6 +304,7 @@ def create_app() -> FastAPI:
             "youtube_session_server": bool((os.getenv("YOUTUBE_SESSION_SERVER") or "").strip()),
             "bump_worker_file": os.path.exists("/tmp/midvox-bump-worker.pid"),
             "discord_login_file": os.path.exists("/tmp/midvox-discord-login.json"),
+            "login_browser": _login_browser_status(),
         }
         try:
             bot = get_bot()

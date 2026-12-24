@@ -26,22 +26,34 @@ COOKIE_FILE = Path(os.getenv("COOKIE_PATH", "/tmp/midvox-youtube-cookies.json"))
 LOGIN_HOST = os.getenv("YT_LOGIN_HOST", "127.0.0.1")
 LOGIN_PORT = int(os.getenv("YT_LOGIN_PORT", "8082"))
 BROWSER_LOG_DIR = Path(os.getenv("LOGIN_BROWSER_LOG_DIR", "/tmp/midvox-login"))
+BROWSER_STATUS_FILE = BROWSER_LOG_DIR / "last-start.json"
 
 
 def _env_flag(name):
     return (os.getenv(name, "") or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def login_chrome_binary():
-    """Prefer real Google Chrome; Google blocks bare Chromium at sign-in."""
+def login_chrome_candidates():
+    """Return browser binaries to try, real Chrome first.
+
+    Instagram also accepts Debian's Chromium. On a rebuilt image a new Google
+    Chrome release can hang before opening DevTools, so keep the system
+    Chromium as a fallback binary instead of failing every login.
+    """
     override = (os.getenv("LOGIN_CHROME_BIN", "") or "").strip()
     if override:
-        return override
+        return [override]
+    paths = []
     for name in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
         path = shutil.which(name)
-        if path:
-            return path
-    return "chromium"
+        if path and path not in paths:
+            paths.append(path)
+    return paths or ["chromium"]
+
+
+def login_chrome_binary():
+    """Prefer real Google Chrome; Google blocks bare Chromium at sign-in."""
+    return login_chrome_candidates()[0]
 
 
 CHROME_BIN = login_chrome_binary()
@@ -64,7 +76,7 @@ elif _LOGIN_HEADLESS_ENV in ("1", "true", "yes", "on"):
     HEADLESS_LOGIN = True
 else:
     HEADLESS_LOGIN = LOW_MEMORY
-DEFAULT_START_TIMEOUT = "150" if LOW_MEMORY else "40"
+DEFAULT_START_TIMEOUT = "150" if LOW_MEMORY else "75"
 try:
     BROWSER_START_TIMEOUT = max(
         10.0,
@@ -72,6 +84,15 @@ try:
     )
 except ValueError:
     BROWSER_START_TIMEOUT = float(DEFAULT_START_TIMEOUT)
+# The dashboard proxy waits 180 seconds. Split that window across a primary
+# launch and clean-profile/binary fallbacks so a slow first attempt cannot
+# leave no time to recover, and a wedged Chrome cannot exceed the proxy.
+try:
+    BROWSER_START_BUDGET = max(
+        30.0, float(os.getenv("LOGIN_BROWSER_START_BUDGET", "165")),
+    )
+except ValueError:
+    BROWSER_START_BUDGET = 165.0
 
 DEFAULT_COMMAND_TIMEOUT = "30" if LOW_MEMORY else "15"
 try:
@@ -109,43 +130,82 @@ def free_local_port():
         sock.close()
 
 
-_CHROME_UA = None
+_CHROME_UAS = {}
 
 
-def chrome_user_agent():
+def chrome_user_agent(binary=None):
     """Match the installed Chrome version; headless UA can trip Google.
 
     start.sh exports DISCORD_USER_AGENT from the same binary, so the browser
     that creates a Discord token and the worker that uses it share one
     fingerprint.
     """
-    global _CHROME_UA
-    if _CHROME_UA is None:
-        configured = (
-            os.getenv("MIDVOX_BROWSER_USER_AGENT")
-            or os.getenv("DISCORD_USER_AGENT")
-            or ""
-        ).strip()
-        if configured:
-            _CHROME_UA = configured
-            return _CHROME_UA
-        version = ""
-        try:
-            result = subprocess.run(
-                [CHROME_BIN, "--version"], capture_output=True, text=True,
-                timeout=10,
-            )
-            parts = (result.stdout or "").strip().split()
-            if parts and parts[-1].count(".") >= 2:
-                version = parts[-1]
-        except Exception:
-            version = ""
-        _CHROME_UA = (
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-            f"(KHTML, like Gecko) Chrome/{version or '141.0.0.0'} "
-            "Safari/537.36"
+    binary = binary or CHROME_BIN
+    if binary in _CHROME_UAS:
+        return _CHROME_UAS[binary]
+    configured = (
+        os.getenv("MIDVOX_BROWSER_USER_AGENT")
+        or os.getenv("DISCORD_USER_AGENT")
+        or ""
+    ).strip()
+    if configured:
+        _CHROME_UAS[binary] = configured
+        return configured
+    version = ""
+    try:
+        result = subprocess.run(
+            [binary, "--version"], capture_output=True, text=True,
+            timeout=10,
         )
-    return _CHROME_UA
+        parts = (result.stdout or "").strip().split()
+        if parts and parts[-1].count(".") >= 2:
+            version = parts[-1]
+    except Exception:
+        version = ""
+    _CHROME_UAS[binary] = (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) Chrome/{version or '141.0.0.0'} "
+        "Safari/537.36"
+    )
+    return _CHROME_UAS[binary]
+
+
+def warp_proxy_url():
+    """Return the supervised Cloudflare WARP HTTP proxy when it is live."""
+    if _env_flag("LOGIN_DIRECT"):
+        return ""
+    path = Path("/tmp/midvox-warp-proxy.txt")
+    proxy = ""
+    try:
+        if time.time() - path.stat().st_mtime <= 90:
+            proxy = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    if not proxy and not path.exists():
+        proxy = (os.getenv("COBALT_PROXY_URL") or "").strip()
+    return proxy if proxy.startswith("http") else ""
+
+
+def record_browser_status(kind, **fields):
+    """Write credential-free login startup diagnostics for /api/health."""
+    try:
+        data = json.loads(BROWSER_STATUS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    current = data.get(kind)
+    entry = dict(current) if isinstance(current, dict) else {}
+    entry.update(fields)
+    entry["updated_at"] = round(time.time(), 3)
+    data[kind] = entry
+    try:
+        BROWSER_STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        pending = BROWSER_STATUS_FILE.with_suffix(".pending")
+        pending.write_text(json.dumps(data), encoding="utf-8")
+        pending.replace(BROWSER_STATUS_FILE)
+    except OSError:
+        pass
 
 
 _VOLATILE_COOKIES = {
@@ -619,6 +679,7 @@ class LoginBrowser:
         # a redeploy and make every later login attempt fail.
         self.debug_port = None
         self.process = self.display = self.session = None
+        self.binary = CHROME_BIN
         # A fixed profile keeps the Google session if Chrome dies mid-login, so
         # reopening the browser resumes the same login instead of starting over.
         self.profile_dir = Path(tempfile.gettempdir()) / f"midvox-{kind}-login-profile"
@@ -1185,6 +1246,13 @@ class LoginBrowser:
         lock = Path(f"/tmp/.X{number}-lock")
         socket = Path(f"/tmp/.X11-unix/X{number}")
         if not lock.exists():
+            # A killed Xvfb can leave its socket without a lock. Xvfb refuses
+            # to take that display number again, so remove the stale socket.
+            if socket.exists():
+                try:
+                    socket.unlink()
+                except OSError:
+                    pass
             return not socket.exists()
         owner = cls.display_lock_owner(number)
         if owner is None:
@@ -1229,7 +1297,9 @@ class LoginBrowser:
         for line in text.splitlines()[-limit:]:
             lowered = line.lower()
             if not line.strip() or any(word in lowered for word in (
-                    "cookie", "authorization", "password", "token=")):
+                    "cookie", "authorization", "password", "token=",
+                    "dbus", "failed to call method", "object_proxy",
+                    "failed to connect to the bus")):
                 continue
             lines.append(line.strip()[:220])
         return " | ".join(lines)
@@ -1245,7 +1315,7 @@ class LoginBrowser:
         mode = "headless" if self.headless else "headful"
         detail = (
             f"The login browser could not start "
-            f"({mode} {Path(CHROME_BIN).name}: {reason})."
+            f"({mode} {Path(self.binary).name}: {reason})."
         )
         if LOW_MEMORY and (
             "out of memory" in reason or "did not answer" in reason
@@ -1320,12 +1390,13 @@ class LoginBrowser:
         )
 
     async def start(self):
-        """Launch the browser, falling back to headless when headful hangs.
+        """Launch the browser, with clean-profile and binary fallbacks.
 
         Headful under Xvfb is the mode Google accepts, but on a small instance
         it can start Chrome and still never answer DevTools. Headless=new is
-        smaller and starts reliably, so keep it as a second attempt instead of
-        failing the whole login.
+        smaller and starts reliably. A profile or binary left by an earlier
+        failed launch can also wedge startup, so retry with a fresh profile and
+        Debian's Chromium within one bounded window.
         """
         # A reopened Discord browser may auto-login from its profile. Allow the
         # watcher to recognise that saved token and close the tab again instead
@@ -1335,33 +1406,80 @@ class LoginBrowser:
         self.auto_saved_at = 0.0
         self.last_cookie_check = 0.0
         self.discord_captured = False
-        attempts = [self.headless]
         preferred = self.headless
-        if not self.headless:
-            attempts.append(True)
+        preferred_binary = CHROME_BIN
+        binaries = login_chrome_candidates()
+        attempts = []
+        if self.headless:
+            attempts.append((True, False, binaries[0]))
+            attempts.append((True, True, binaries[0]))
+        else:
+            attempts.append((False, False, binaries[0]))
+            attempts.append((True, True, binaries[0]))
+        if len(binaries) > 1:
+            attempts.append((True, True, binaries[1]))
+        deadline = time.monotonic() + BROWSER_START_BUDGET
         last_error = None
-        for headless in attempts:
+        history = []
+        for index, (headless, fresh_profile, binary) in enumerate(attempts):
+            remaining = deadline - time.monotonic()
+            if remaining <= 5:
+                break
+            left = len(attempts) - index
+            if left == 1:
+                timeout = remaining
+            elif index == 0:
+                timeout = max(25.0, remaining * 0.4)
+            else:
+                timeout = max(20.0, remaining / left)
+            timeout = min(BROWSER_START_TIMEOUT, timeout)
             self.headless = headless
-            timeout = BROWSER_START_TIMEOUT
-            if len(attempts) > 1:
-                timeout = max(30.0, BROWSER_START_TIMEOUT * 0.45)
+            self.binary = binary
+            started = time.monotonic()
             try:
-                await self._start_once(timeout)
+                await self._start_once(timeout, binary=binary, fresh_profile=fresh_profile)
+                elapsed = round(time.monotonic() - started, 2)
+                record_browser_status(
+                    self.kind, state="running", headless=headless,
+                    binary=Path(binary).name, fresh_profile=fresh_profile,
+                    seconds=elapsed, timeout=round(timeout, 1),
+                    error="", attempts=history,
+                )
                 return
             except ValueError as exc:
                 last_error = exc
+                elapsed = round(time.monotonic() - started, 2)
                 mode = "headless" if headless else "headful"
                 print(f"[{self.kind}-login] {mode} attempt failed: {exc}", flush=True)
+                history.append({
+                    "mode": mode, "binary": Path(binary).name,
+                    "fresh_profile": fresh_profile, "seconds": elapsed,
+                    "timeout": round(timeout, 1), "error": str(exc)[:280],
+                })
+                record_browser_status(
+                    self.kind, state="failed", headless=headless,
+                    binary=Path(binary).name, fresh_profile=fresh_profile,
+                    seconds=elapsed, timeout=round(timeout, 1),
+                    error=str(exc)[:280], attempts=history,
+                )
                 await self.stop()
+        # Never reuse the profile that just failed to start: a corrupt/cache
+        # heavy profile would make every later Open browser hang again.
+        await asyncio.to_thread(self.purge_profile)
         self.headless = preferred
+        self.binary = preferred_binary
         raise last_error or ValueError("The login browser could not start.")
 
-    async def _start_once(self, timeout=None):
+    async def _start_once(self, timeout=None, binary=None, fresh_profile=False):
         timeout = timeout or BROWSER_START_TIMEOUT
+        binary = binary or CHROME_BIN
+        self.binary = binary
         await self.stop()
         # Chrome children can outlive a crashed attempt. Clear them before
         # launching another browser or a 512 MB instance will run out of memory.
         await asyncio.to_thread(reap_orphan_browsers)
+        if fresh_profile:
+            await asyncio.to_thread(self.purge_profile)
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         self.profile_dir.chmod(0o700)
         # A crash or killed attempt can leave singleton links and a port file
@@ -1377,7 +1495,7 @@ class LoginBrowser:
         self.debug_port = free_local_port()
         if not self.headless:
             await self.start_display()
-        args = [CHROME_BIN, "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+        args = [binary, "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
                 "--no-first-run", "--no-default-browser-check", "--password-store=basic",
                 "--mute-audio", "--remote-allow-origins=*",
                 "--remote-debugging-address=127.0.0.1",
@@ -1388,6 +1506,10 @@ class LoginBrowser:
                 "--disable-renderer-backgrounding",
                 "--disable-backgrounding-occluded-windows",
                 "--disable-hang-monitor",
+                "--disable-sync", "--no-service-autorun",
+                "--disable-session-crashed-bubble", "--disable-infobars",
+                "--disable-notifications", "--disable-application-cache",
+                "--disk-cache-size=1048576", "--media-cache-size=1048576",
                 # Both modes skip background work so a 512 MB instance keeps
                 # memory and CPU for the sign-in page itself.
                 "--disable-extensions", "--disable-background-networking",
@@ -1402,10 +1524,11 @@ class LoginBrowser:
                 "--renderer-process-limit=1",
                 "--js-flags=--max-old-space-size=128",
                 "--lang=en-US",
-                f"--user-agent={chrome_user_agent()}",
+                f"--user-agent={chrome_user_agent(binary)}",
                 "--disable-features=Translate,BackForwardCache,"
                 "CalculateNativeWinOcclusion,site-per-process,IsolateOrigins,"
-                "OptimizationHints,MediaRouter",
+                "OptimizationHints,MediaRouter,InterestFeedContentSuggestions,"
+                "AutofillServerCommunication",
             ])
         else:
             # Headful under Xvfb with normal browser flags. Google rejects
@@ -1420,19 +1543,24 @@ class LoginBrowser:
                 "--renderer-process-limit=1",
                 "--disable-site-isolation-trials",
                 "--disable-features=site-per-process,IsolateOrigins,"
-                "CalculateNativeWinOcclusion,Translate,BackForwardCache",
+                "CalculateNativeWinOcclusion,Translate,BackForwardCache,"
+                "OptimizationHints,MediaRouter,InterestFeedContentSuggestions,"
+                "AutofillServerCommunication",
             ])
         args.append("about:blank" if self.kind in ("youtube", "instagram") else self.url)
-        if self.kind == "youtube" and os.getenv("COBALT_PROXY_URL"):
-            args.insert(-1, f"--proxy-server={os.environ['COBALT_PROXY_URL']}")
+        if self.kind in ("youtube", "instagram"):
+            proxy = warp_proxy_url()
+            if proxy:
+                args.insert(-1, f"--proxy-server={proxy}")
         chromium_log = self.open_browser_log("chromium")
         env = dict(os.environ)
         if self.display_name:
             env["DISPLAY"] = self.display_name
         mode = "headless" if self.headless else "headful"
         print(
-            f"[{self.kind}-login] launching {mode} {Path(CHROME_BIN).name} "
-            f"(DevTools port {self.debug_port}, start timeout {timeout:.0f}s)",
+            f"[{self.kind}-login] launching {mode} {Path(binary).name} "
+            f"(fresh profile: {fresh_profile}, DevTools port {self.debug_port}, "
+            f"start timeout {timeout:.0f}s)",
             flush=True,
         )
         try:
@@ -1444,7 +1572,7 @@ class LoginBrowser:
             await self.stop()
             raise ValueError(
                 "The login browser could not start "
-                f"({Path(CHROME_BIN).name} is missing: {exc.strerror or exc}). "
+                f"({Path(binary).name} is missing: {exc.strerror or exc}). "
                 "Check the deployment image."
             ) from exc
         self.session = ClientSession(timeout=ClientTimeout(total=8, connect=3))
