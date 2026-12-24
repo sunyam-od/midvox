@@ -11,6 +11,7 @@ import os
 import re
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -27,6 +28,12 @@ _VIDEO_PATTERNS = (
     re.compile(r'<video[^>]+src="([^"]+)"', re.IGNORECASE),
     re.compile(r'<meta[^>]+property="og:video"[^>]+content="([^"]+)"', re.IGNORECASE),
 )
+_LAST_ERROR = ""
+
+
+def last_error():
+    """Return a secret-free summary of the latest embed attempt."""
+    return _LAST_ERROR[:300]
 
 
 def video_url_from_html(page):
@@ -52,6 +59,8 @@ def download(shortcode, limit, *, cookie_header="", timeout=10, deadline=None):
     Returns a temp file path, or ``None``. The file may exceed ``limit`` so the
     caller can compress the only rendition Instagram exposes.
     """
+    global _LAST_ERROR
+    _LAST_ERROR = ""
     def _request_timeout():
         if deadline is None:
             return timeout
@@ -88,7 +97,12 @@ def download(shortcode, limit, *, cookie_header="", timeout=10, deadline=None):
             request = urllib.request.Request(page_url, headers=headers)
             with urllib.request.urlopen(request, timeout=request_timeout) as response:
                 page = response.read(2 * 1024 * 1024).decode("utf-8", "replace")
+        except urllib.error.HTTPError as error:
+            _LAST_ERROR = f"embed_http_{error.code}"
+            print(f"[InstaDL] Instagram embed page unavailable: HTTP {error.code}")
+            continue
         except Exception as error:
+            _LAST_ERROR = f"embed_{type(error).__name__}"
             print(f"[InstaDL] Instagram embed page unavailable: {type(error).__name__}")
             continue
         video_url = video_url_from_html(page)
@@ -96,6 +110,8 @@ def download(shortcode, limit, *, cookie_header="", timeout=10, deadline=None):
             break
 
     if not video_url:
+        if not _LAST_ERROR:
+            _LAST_ERROR = "embed_no_video_url"
         return None
 
     parsed = urllib.parse.urlsplit(video_url)
@@ -151,8 +167,10 @@ def download(shortcode, limit, *, cookie_header="", timeout=10, deadline=None):
         if head[4:8] != b"ftyp" and head[:4] != b"\x1aE\xdf\xa3":
             return None
         keep = True
+        _LAST_ERROR = ""
         return path
     except Exception as error:
+        _LAST_ERROR = f"embed_media_{type(error).__name__}"
         print(f"[InstaDL] Instagram embed download failed: {type(error).__name__}")
         return None
     finally:

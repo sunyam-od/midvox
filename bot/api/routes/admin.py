@@ -209,6 +209,46 @@ async def media_diagnose(
 
     limit = max(1_000_000, min(int(payload.limit), 200_000_000))
     budget = max(20.0, min(float(payload.budget), 180.0))
+    if payload.mode == "routes":
+        if payload.source != "instagram":
+            raise HTTPException(
+                status_code=400,
+                detail="routes mode is only available for Instagram.",
+            )
+        from media_cookies import instagram_cookie_header
+        import instagram_api
+        shortcode = payload.url.rstrip("/").rsplit("/", 1)[-1]
+        header = instagram_cookie_header()
+        started = time.monotonic()
+        path = await asyncio.to_thread(
+            instagram_api.download,
+            shortcode,
+            limit,
+            cookie_header=header,
+            timeout=10,
+            deadline=time.monotonic() + min(budget, 40.0),
+        )
+        seconds = round(time.monotonic() - started, 2)
+        size = 0
+        if path:
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                pass
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        return {
+            "ok": bool(path),
+            "mode": payload.mode,
+            "source": payload.source,
+            "seconds": seconds,
+            "bytes": size,
+            "cookie_present": bool(header),
+            "error": "" if path else (instagram_api.last_error() or "no media"),
+            "diagnostics": instagram_api.latest_diagnostics(),
+        }
     extract_only = payload.mode != "download"
     clients = None
     if payload.clients:

@@ -19,8 +19,14 @@ import urllib.parse
 from functools import partial
 from cobalt_client import CobaltClient
 from hosted_downloads import HostedDownloads
-from instagram_api import download as download_instagram_api
-from instagram_embed import download as download_instagram_embed
+from instagram_api import (
+    download as download_instagram_api,
+    last_error as instagram_api_last_error,
+)
+from instagram_embed import (
+    download as download_instagram_embed,
+    last_error as instagram_embed_last_error,
+)
 from media_cookies import (
     instagram_cookie_file,
     instagram_cookie_header,
@@ -797,6 +803,13 @@ class InstaDownloader(commands.Cog):
             os.getenv("YTDLP_PROXY") or os.getenv("MEDIA_PROXY_URL")
         )):
             egresses.append((f"proxy{index + 1}", {"proxy": proxy}))
+        if source == "instagram":
+            # The saved session is validated from the direct egress and works
+            # there; a WARP exit can be rate-limited or stall Instagram's API
+            # for tens of seconds. Try the container's direct route first and
+            # keep WARP as the fallback.
+            egress_order = {"direct": 0, "warp": 1}
+            egresses.sort(key=lambda item: egress_order.get(item[0], 2))
 
         if source == "youtube":
             # A signed-in YouTube request needs yt-dlp's JavaScript challenge
@@ -954,24 +967,22 @@ class InstaDownloader(commands.Cog):
             # yt-dlp's default retry ladder before another route is tried.
             instagram_base = {
                 **base,
-                "socket_timeout": 10,
-                "retries": 1,
-                "fragment_retries": 1,
-                "extractor_retries": 1,
-                "file_access_retries": 1,
+                "socket_timeout": 8,
+                "retries": 0,
+                "fragment_retries": 0,
+                "extractor_retries": 0,
+                "file_access_retries": 0,
             }
             for label, egress in egresses:
                 direct = {**instagram_base, **egress}
-                if cookie_file or username:
-                    authenticated = dict(direct)
-                    if cookie_file:
-                        authenticated["cookiefile"] = cookie_file
-                    if username:
-                        authenticated["username"] = username
-                        authenticated["password"] = password
-                    add(label, authenticated)
                 if cookie_file:
-                    add(label, {**direct, "cookiefile": cookie_file})
+                    add(f"{label}+cookies", {**direct, "cookiefile": cookie_file})
+                elif username:
+                    add(f"{label}+login", {
+                        **direct,
+                        "username": username,
+                        "password": password,
+                    })
                 add(label, dict(direct))
 
         last_error = None
@@ -1245,6 +1256,16 @@ class InstaDownloader(commands.Cog):
             self._last_failure_reason = (
                 f"crash={type(error).__name__}: {str(error)[:400]}"
             )
+            info = getattr(self, "_last_download_info", None)
+            if isinstance(info, dict) and info.get("status") == "running":
+                info.update({
+                    "status": "failed",
+                    "error": type(error).__name__,
+                    "seconds": round(
+                        time.time() - float(info.get("started_at") or time.time()),
+                        2,
+                    ),
+                })
             try:
                 await self._send_status(
                     message.channel,
@@ -1254,6 +1275,15 @@ class InstaDownloader(commands.Cog):
             except Exception:
                 pass
         finally:
+            info = getattr(self, "_last_download_info", None)
+            if isinstance(info, dict) and info.get("status") == "running":
+                info.update({
+                    "status": "incomplete",
+                    "seconds": round(
+                        time.time() - float(info.get("started_at") or time.time()),
+                        2,
+                    ),
+                })
             self._pending_downloads.discard(failure_key)
             if succeeded:
                 self._failed_downloads.discard(failure_key)
@@ -1460,14 +1490,25 @@ class InstaDownloader(commands.Cog):
                 return cap
             return max(0.0, min(cap, overall_deadline - time.monotonic()))
 
-        async def attempt_route(name, func, *args, returns_pair=False, **kwargs):
+        async def attempt_route(
+            name, func, *args, returns_pair=False, route_timeout=None, **kwargs
+        ):
             entry = {"name": name, "ok": False, "seconds": 0.0}
             routes.append(entry)
             route_started = time.monotonic()
+            future = loop.run_in_executor(None, partial(func, *args, **kwargs))
             try:
-                result = await loop.run_in_executor(
-                    None, partial(func, *args, **kwargs)
-                )
+                if route_timeout is not None:
+                    result = await asyncio.wait_for(
+                        future, timeout=max(0.5, float(route_timeout))
+                    )
+                else:
+                    result = await future
+            except asyncio.TimeoutError:
+                entry["seconds"] = round(time.monotonic() - route_started, 2)
+                entry["error"] = "timeout"
+                print(f"[InstaDL] {name} route timed out after {entry['seconds']}s")
+                return (None, "timeout") if returns_pair else None
             except Exception as error:
                 entry["seconds"] = round(time.monotonic() - route_started, 2)
                 entry["error"] = type(error).__name__
@@ -1480,6 +1521,8 @@ class InstaDownloader(commands.Cog):
                     else (result, None)
                 )
                 entry["ok"] = bool(path)
+                if not path:
+                    entry["error"] = str(error or "no media")[:200]
                 return path, error
             entry["ok"] = bool(result)
             return result
@@ -1495,10 +1538,15 @@ class InstaDownloader(commands.Cog):
                         upload_limit,
                         cookie_header=instagram_cookies,
                         deadline=time.monotonic() + budget,
+                        route_timeout=budget + 0.5,
                     )
                     if file_path:
                         route_name = "instagram_api"
                         print("[InstaDL] Instagram API downloaded successfully")
+                    else:
+                        routes[-1].setdefault(
+                            "error", instagram_api_last_error() or "no media"
+                        )
 
             if not file_path:
                 budget = instagram_budget(INSTAGRAM_EMBED_SECONDS)
@@ -1511,10 +1559,15 @@ class InstaDownloader(commands.Cog):
                         cookie_header=instagram_cookies,
                         timeout=min(12.0, budget),
                         deadline=time.monotonic() + budget,
+                        route_timeout=budget + 0.5,
                     )
                     if file_path:
                         route_name = "instagram_embed"
                         print("[InstaDL] Instagram embed downloaded successfully")
+                    else:
+                        routes[-1].setdefault(
+                            "error", instagram_embed_last_error() or "no media"
+                        )
 
             if not file_path and not cobalt_disabled:
                 budget = instagram_budget(INSTAGRAM_COBALT_SECONDS)
@@ -1526,9 +1579,15 @@ class InstaDownloader(commands.Cog):
                         upload_limit,
                         source,
                         deadline_seconds=budget,
+                        route_timeout=budget + 0.5,
                     )
                     if file_path:
                         route_name = "cobalt"
+                    else:
+                        routes[-1].setdefault(
+                            "error",
+                            str(self._last_cobalt_error or "no media")[:200],
+                        )
 
             if not file_path:
                 budget = instagram_budget(INSTAGRAM_HOSTED_SECONDS)
@@ -1540,6 +1599,7 @@ class InstaDownloader(commands.Cog):
                         upload_limit,
                         source,
                         deadline=time.monotonic() + budget,
+                        route_timeout=budget + 0.5,
                     )
                     if file_path:
                         route_name = "hosted"
@@ -1555,6 +1615,7 @@ class InstaDownloader(commands.Cog):
                         source,
                         budget=budget,
                         returns_pair=True,
+                        route_timeout=budget + 0.5,
                     )
                     if file_path:
                         route_name = "ytdlp"

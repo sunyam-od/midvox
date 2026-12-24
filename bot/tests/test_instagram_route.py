@@ -64,6 +64,8 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             "INSTAGRAM_TOTAL_SECONDS": 75,
             "download_instagram_api": fake_api,
             "download_instagram_embed": fake_embed,
+            "instagram_api_last_error": lambda: "api fail",
+            "instagram_embed_last_error": lambda: "embed fail",
             "is_valid_video": lambda path: True,
             "compress_to_budget": lambda *a: None,
             "_trim_process_memory": lambda: None,
@@ -151,8 +153,37 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.assertEqual(info["ytdlp_error"], "yt-dlp failed")
         self.assertEqual(info["cobalt_error"], "error.api.fetch.fail")
+        self.assertEqual(info["routes"][0]["error"], "api fail")
+        self.assertEqual(info["routes"][1]["error"], "embed fail")
+        self.assertEqual(info["routes"][-1]["error"], "yt-dlp failed")
         self.assertGreaterEqual(info["seconds"], 0)
         bot._send_download_failure.assert_awaited_once()
+
+    async def test_hung_route_is_reported_as_timeout(self):
+        import threading
+
+        namespace = self.namespace(api=None, embed=None)
+        namespace["INSTAGRAM_API_SECONDS"] = 0.6
+        namespace["INSTAGRAM_TOTAL_SECONDS"] = 4
+        release = threading.Event()
+
+        def slow_api(shortcode, limit, **kwargs):
+            release.wait(1.5)
+            return None
+
+        namespace["download_instagram_api"] = slow_api
+        namespace["download_instagram_embed"] = lambda *a, **k: None
+        bot = self.bot()
+        bot._cobalt_download = lambda *a, **k: None
+        started = time.monotonic()
+        result = await self.run_method(bot, namespace)
+        elapsed = time.monotonic() - started
+        release.set()
+        self.assertFalse(result)
+        self.assertLess(elapsed, 2.2)
+        info = bot._last_download_info
+        self.assertEqual(info["status"], "failed")
+        self.assertEqual(info["routes"][0]["error"], "timeout")
 
 
 if __name__ == "__main__":
